@@ -1,15 +1,15 @@
-"""Бот в Telegram: отвечает только владельцу (ALLOWED_USER_ID)."""
 import re
 import time
 from urllib.parse import quote
 
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, Message
 
 import config
-from extract import normalize_place
+from extract import extract_route_points, normalize_place
 from geo import geocode, sample_points
+from map_render import render_route_map
 from routing import RouteError, build_route
 
 router = Router()
@@ -18,12 +18,17 @@ router.message.filter(F.from_user.id == config.ALLOWED_USER_ID)
 HELP = (
     "Как пользоваться:\n"
     "1) Пришли геопозицию (скрепка → Геопозиция) — это точка «откуда».\n"
-    "2) Напиши, куда едешь: адрес или место. Или сразу «откуда -> куда».\n"
+    "2) Напиши, куда едешь, или сразу маршрут в любом виде:\n"
+    "   • Фонтанская дорога, 25Ж -> фитнес-стадиум\n"
+    "   • Фонтанская дорога, 25Ж на фитнес-стадиум\n"
+    "   • от Привоза до Аркадии\n"
     "/events — что бот сейчас считает активными отметками.\n\n"
+    "В ответ бот пришлёт карту со схемой объезда, отметками ТЦК и блокпостов и ссылку на Google Maps.\n"
     "Отметки — это только то, что написали в чатах. Бот не видит свежее и не отличает ложное."
 )
 
-KIND_RU = {"van": "микроавтобус", "patrol": "патруль", "checkpoint": "блокпост"}
+KIND_RU = {"van": "микроавтобус (ТЦК)", "patrol": "патруль (ТЦК)", "checkpoint": "блокпост"}
+PREFIX_STOP_WORDS = {"тц", "жк", "бц", "ул", "пр", "пер", "пл", "ст", "мкр"}
 
 
 def _ago(ts: float) -> str:
@@ -45,6 +50,34 @@ def google_link(origin, dest, coords, with_waypoints: bool) -> str:
         if wps:
             url += "&waypoints=" + quote("|".join(f"{a:.5f},{b:.5f}" for a, b in wps), safe=",")
     return url
+
+
+def parse_route_parts(text: str) -> tuple[str, str] | None:
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned:
+        return None
+
+    arrow_parts = re.split(r"\s*(?:->|→|=>)\s*", cleaned, maxsplit=1)
+    if len(arrow_parts) == 2 and arrow_parts[0] and arrow_parts[1]:
+        return arrow_parts[0], arrow_parts[1]
+
+    dash_parts = re.split(r"\s+[—–-]\s+", cleaned, maxsplit=1)
+    if len(dash_parts) == 2 and dash_parts[0] and dash_parts[1]:
+        return dash_parts[0], dash_parts[1]
+
+    prep_match = re.match(r"^(?:от|с|со|из)\s+(.+?)\s+(?:до|на|в|во)\s+(.+)$", cleaned, flags=re.IGNORECASE)
+    if prep_match:
+        return prep_match.group(1).strip(), prep_match.group(2).strip()
+
+    mid_match = re.match(r"^(.+?)\s+(?:на|до)\s+(.+)$", cleaned, flags=re.IGNORECASE)
+    if mid_match:
+        left = mid_match.group(1).strip()
+        right = mid_match.group(2).strip()
+        last_word = left.split()[-1].lower().strip(".,") if left.split() else ""
+        if len(left) >= 4 and len(right) >= 2 and last_word not in PREFIX_STOP_WORDS:
+            return left, right
+
+    return None
 
 
 @router.message(Command("start", "help"))
@@ -81,10 +114,13 @@ async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
 @router.message(F.text & ~F.text.startswith("/"))
 async def on_text(message: Message, store, http, cache, state):
     text = message.text.strip()
-    parts = re.split(r"\s*(?:->|→|=>)\s*", text, maxsplit=1)
-    if len(parts) == 2:
-        o, o_info = await _resolve(http, parts[0], cache)
-        d, d_info = await _resolve(http, parts[1], cache)
+    parsed = parse_route_parts(text)
+    if parsed is None and not state.get("origin"):
+        parsed = await extract_route_points(text)
+
+    if parsed is not None:
+        o, o_info = await _resolve(http, parsed[0], cache)
+        d, d_info = await _resolve(http, parsed[1], cache)
         if not o or not d:
             missing = []
             if not o:
@@ -96,7 +132,7 @@ async def on_text(message: Message, store, http, cache, state):
         origin, dest = (o[0], o[1]), (d[0], d[1])
     else:
         if not state.get("origin"):
-            await message.answer("Сначала пришли геопозицию или напиши «откуда -> куда».")
+            await message.answer("Сначала пришли геопозицию или напиши «откуда -> куда» (или «откуда на куда»).")
             return
         d, d_info = await _resolve(http, text, cache)
         if not d:
@@ -104,8 +140,11 @@ async def on_text(message: Message, store, http, cache, state):
             return
         origin, dest = state["origin"], (d[0], d[1])
 
+    await message.bot.send_chat_action(message.chat.id, "upload_photo")
+    active_events = store.active()
+
     try:
-        res = await build_route(http, origin, dest, store.active())
+        res = await build_route(http, origin, dest, active_events)
     except RouteError as exc:
         await message.answer(str(exc))
         return
@@ -115,13 +154,29 @@ async def on_text(message: Message, store, http, cache, state):
     link = google_link(origin, dest, r.coords, with_waypoints=res.detoured)
 
     if not res.hits:
-        head = f"Маршрут: {km:.1f} км, ~{mins} мин. На пути отметок нет."
+        head = f"Условно безопасный проезд: {km:.1f} км, ~{mins} мин. На пути отметок нет."
     elif res.detoured and not res.still:
         extra = round((r.duration_s - b.duration_s) / 60)
-        head = f"Объезд: {km:.1f} км, ~{mins} мин ({extra:+d} мин к прямому).\nОбхожу:\n" + "\n".join(_line(e) for e in res.hits)
+        head = (
+            f"Условно безопасный объезд: {km:.1f} км, ~{mins} мин ({extra:+d} мин к прямому).\n"
+            "Обхожу:\n" + "\n".join(_line(e) for e in res.hits)
+        )
     else:
         head = (
             f"⚠️ Полностью объехать не удалось: {km:.1f} км, ~{mins} мин.\nРядом с маршрутом отметки:\n"
             + "\n".join(_line(e) for e in (res.still or res.hits))
         )
-    await message.answer(f"{head}\n\n{link}\n\nОтметки могли устареть или быть ложными.", disable_web_page_preview=True)
+
+    body = f"{head}\n\n{link}\n\nОтметки могли устареть или быть ложными."
+    map_png = await render_route_map(http, origin, dest, res, active_events, config.AVOID_RADIUS_M)
+
+    if map_png:
+        photo = BufferedInputFile(map_png, filename="route.png")
+        if len(body) <= 1024:
+            await message.answer_photo(photo=photo, caption=body)
+        else:
+            short_caption = head[:1000] + ("..." if len(head) > 1000 else "")
+            await message.answer_photo(photo=photo, caption=short_caption)
+            await message.answer(body, disable_web_page_preview=True)
+    else:
+        await message.answer(body, disable_web_page_preview=True)

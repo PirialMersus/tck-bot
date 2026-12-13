@@ -107,3 +107,33 @@ async def normalize_place(place: str) -> str:
         return "".join(p.get("text", "") for p in parts).strip()
     except Exception:
         return ""
+
+
+async def extract_route_points(text: str) -> tuple[str, str] | None:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent"
+    prompt = (
+        f"Извлеки из запроса пользователя по городу {config.CITY_NAME} точку отправления (origin) и точку назначения (destination). "
+        'Верни СТРОГО JSON без markdown: {"origin":"...","destination":"..."}. '
+        "Если в тексте указана только одна точка назначения или это не маршрут, верни пустые строки."
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:300]}"}]}],
+        "generationConfig": {
+            "maxOutputTokens": 120,
+            "responseMimeType": "application/json",
+        },
+    }
+    try:
+        resp = await _get_client().post(url, params={"key": config.GEMINI_API_KEY}, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = "".join(p.get("text", "") for p in parts)
+        parsed = _loads(raw)
+        origin = str(parsed.get("origin") or "").strip()
+        dest = str(parsed.get("destination") or "").strip()
+        if origin and dest:
+            return origin, dest
+    except Exception:
+        return None
+    return None
