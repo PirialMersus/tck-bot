@@ -3,10 +3,18 @@ import re
 import time
 from urllib.parse import quote
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, ChatMemberUpdated, Message
+from aiogram.types import (
+    BotCommand,
+    BufferedInputFile,
+    ChatMemberUpdated,
+    KeyboardButton,
+    MenuButtonCommands,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
 import config
 from extract import extract_route_points, normalize_place
@@ -18,16 +26,66 @@ log = logging.getLogger("bot")
 
 router = Router()
 
+BOT_DESCRIPTION = (
+    "🛡 Навигатор безопасных маршрутов\n\n"
+    "Строю маршруты по городу в объезд свежих отметок ТЦК, патрулей и блокпостов из локальных чатов.\n\n"
+    "• 🗺 Карта объезда с нанесёнными отметками\n"
+    "• 📍 Построение пути от вашей геопозиции или между любыми адресами\n"
+    "• 🔗 Готовая ссылка для Google Maps\n"
+    "• 📡 Список активных отметок в реальном времени\n\n"
+    "Нажмите «Старт», чтобы начать."
+)
+
+BOT_SHORT_DESCRIPTION = (
+    "🛡 Маршруты в объезд свежих отметок из городских чатов: карта, список отметок и ссылка в Google Maps."
+)
+
+BOT_COMMANDS = [
+    BotCommand(command="start", description="Главное меню и инструкция"),
+    BotCommand(command="events", description="Активные отметки сейчас"),
+    BotCommand(command="help", description="Как пользоваться ботом"),
+]
+
+BTN_LOCATION = "📍 Моя геопозиция"
+BTN_EVENTS = "📡 Активные отметки"
+BTN_HELP = "ℹ️ Помощь"
+BTN_ACTIVE_USERS = "👥 Активные юзеры"
+
+BASE_KEYBOARD_ROWS = [
+    [KeyboardButton(text=BTN_LOCATION, request_location=True)],
+    [KeyboardButton(text=BTN_EVENTS), KeyboardButton(text=BTN_HELP)],
+]
+
+
+def _build_keyboard(extra_rows=()) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[*BASE_KEYBOARD_ROWS, *extra_rows],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Куда едем? Или: Откуда -> Куда",
+    )
+
+
+MAIN_KEYBOARD = _build_keyboard()
+ADMIN_KEYBOARD = _build_keyboard([[KeyboardButton(text=BTN_ACTIVE_USERS)]])
+
+USER_LABELS: dict[int, str] = {}
+
 HELP = (
-    "Как пользоваться:\n"
-    "1) Пришли геопозицию (скрепка → Геопозиция) — это точка «откуда».\n"
-    "2) Напиши, куда едешь, или сразу маршрут в любом виде:\n"
-    "   • Фонтанская дорога, 25Ж -> фитнес-стадиум\n"
-    "   • Фонтанская дорога, 25Ж на фитнес-стадиум\n"
-    "   • от Привоза до Аркадии\n"
-    "/events — что бот сейчас считает активными отметками.\n\n"
-    "В ответ бот пришлёт карту со схемой объезда, отметками ТЦК и блокпостов и ссылку на Google Maps.\n"
-    "Отметки — это только то, что написали в чатах. Бот не видит свежее и не отличает ложное."
+    "🛡 <b>Навигатор объезда</b>\n"
+    "Строю маршруты в обход свежих отметок ТЦК, патрулей и блокпостов из городских чатов.\n\n"
+    "<b>Как построить маршрут</b>\n"
+    "1️⃣ <b>Одной строкой</b> — напишите откуда и куда:\n"
+    "• <code>Фонтанская дорога, 25Ж -&gt; фитнес-стадиум</code>\n"
+    "• <code>Фонтанская дорога, 25Ж на фитнес-стадиум</code>\n"
+    "• <code>от Привоза до Аркадии</code>\n\n"
+    "2️⃣ <b>От вашей геопозиции</b>\n"
+    "Нажмите <b>«📍 Моя геопозиция»</b> внизу (или 📎 → Геопозиция) и затем отправьте точку назначения.\n\n"
+    "<b>Что вы получите</b>\n"
+    "🗺 Карту со схемой объезда и отметками\n"
+    "🔗 Готовую ссылку для Google Maps\n"
+    "📡 <code>/events</code> — что бот сейчас учитывает\n\n"
+    "⚠️ <i>Отметки берутся только из сообщений в чатах: бот не видит самых свежих событий и не отличает ложные.</i>"
 )
 
 KIND_RU = {"van": "микроавтобус (ТЦК)", "patrol": "патруль (ТЦК)", "checkpoint": "блокпост"}
@@ -58,11 +116,18 @@ def _format_user(user) -> str:
     return f"{full_name} ({handle}id: {user.id})"
 
 
+def _keyboard_for_user(user_id: int | None) -> ReplyKeyboardMarkup:
+    if config.ALLOWED_USER_ID and user_id == config.ALLOWED_USER_ID:
+        return ADMIN_KEYBOARD
+    return MAIN_KEYBOARD
+
+
 def _purge_user_data(user_id: int | None, user_origins: dict, known_users: set):
     if user_id is None:
         return
     user_origins.pop(user_id, None)
     known_users.discard(user_id)
+    USER_LABELS.pop(user_id, None)
 
 
 async def _notify_admin(bot, text: str):
@@ -75,7 +140,10 @@ async def _notify_admin(bot, text: str):
 
 
 async def _ensure_user_registered(user, bot, known_users: set):
-    if user is None or user.id in known_users:
+    if user is None:
+        return
+    USER_LABELS[user.id] = _format_user(user)
+    if user.id in known_users:
         return
     known_users.add(user.id)
     if user.id != config.ALLOWED_USER_ID:
@@ -212,6 +280,7 @@ async def on_my_chat_member(event: ChatMemberUpdated, user_origins: dict, known_
                 f"🔴 Пользователь {verb}:\n{_format_user(user)}\nВсе данные пользователя удалены.",
             )
     elif new_status == "member" and old_status in {"kicked", "left", None}:
+        USER_LABELS[user.id] = _format_user(user)
         if user.id not in known_users:
             known_users.add(user.id)
             if user.id != config.ALLOWED_USER_ID:
@@ -221,28 +290,105 @@ async def on_my_chat_member(event: ChatMemberUpdated, user_origins: dict, known_
                 )
 
 
+async def setup_bot_ui(bot: Bot):
+    steps = (
+        ("set_my_commands", bot.set_my_commands(BOT_COMMANDS)),
+        ("set_chat_menu_button", bot.set_chat_menu_button(menu_button=MenuButtonCommands())),
+        ("set_my_description", bot.set_my_description(description=BOT_DESCRIPTION)),
+        ("set_my_short_description", bot.set_my_short_description(short_description=BOT_SHORT_DESCRIPTION)),
+    )
+    for name, coro in steps:
+        try:
+            await coro
+        except TelegramAPIError as exc:
+            log.warning("%s failed: %s", name, type(exc).__name__)
+
+
 @router.message(Command("start", "help"))
+@router.message(F.text == BTN_HELP)
 async def on_help(message: Message, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
-    await _safe_answer(message, HELP, user_origins, known_users)
+    user_id = message.from_user.id if message.from_user else None
+    await _safe_answer(
+        message,
+        HELP,
+        user_origins,
+        known_users,
+        parse_mode="HTML",
+        reply_markup=_keyboard_for_user(user_id),
+    )
 
 
 @router.message(Command("events"))
+@router.message(F.text == BTN_EVENTS)
 async def on_events(message: Message, store, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
+    user_id = message.from_user.id if message.from_user else None
+    kb = _keyboard_for_user(user_id)
     items = store.active()
     if not items:
-        await _safe_answer(message, "Активных отметок нет.", user_origins, known_users)
+        await _safe_answer(message, "Активных отметок нет.", user_origins, known_users, reply_markup=kb)
         return
-    await _safe_answer(message, "Сейчас учитываю:\n" + "\n".join(_line(e) for e in items), user_origins, known_users)
+    await _safe_answer(
+        message,
+        "Сейчас учитываю:\n" + "\n".join(_line(e) for e in items),
+        user_origins,
+        known_users,
+        reply_markup=kb,
+    )
+
+
+@router.message(F.text == BTN_ACTIVE_USERS)
+async def on_active_users(message: Message, user_origins: dict, known_users: set):
+    user_id = message.from_user.id if message.from_user else None
+    if not config.ALLOWED_USER_ID or user_id != config.ALLOWED_USER_ID:
+        await _safe_answer(
+            message,
+            "Эта кнопка доступна только администратору.",
+            user_origins,
+            known_users,
+            reply_markup=_keyboard_for_user(user_id),
+        )
+        return
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
+    other_ids = sorted(uid for uid in known_users if uid != config.ALLOWED_USER_ID)
+    if not other_ids:
+        await _safe_answer(
+            message,
+            "Активных пользователей пока нет.",
+            user_origins,
+            known_users,
+            reply_markup=ADMIN_KEYBOARD,
+        )
+        return
+    lines = []
+    for uid in other_ids:
+        label = USER_LABELS.get(uid, f"id: {uid}")
+        origin_mark = " 📍" if uid in user_origins else ""
+        lines.append(f"• {label}{origin_mark}")
+    text = f"👥 Активные пользователи ({len(other_ids)}):\n" + "\n".join(lines)
+    await _safe_answer(
+        message,
+        text[:4000],
+        user_origins,
+        known_users,
+        reply_markup=ADMIN_KEYBOARD,
+    )
 
 
 @router.message(F.location)
 async def on_location(message: Message, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
-    if message.from_user:
-        user_origins[message.from_user.id] = (message.location.latitude, message.location.longitude)
-    await _safe_answer(message, "Точку «откуда» запомнил. Теперь напиши, куда едешь.", user_origins, known_users)
+    user_id = message.from_user.id if message.from_user else None
+    if user_id is not None:
+        user_origins[user_id] = (message.location.latitude, message.location.longitude)
+    await _safe_answer(
+        message,
+        "Точку «откуда» запомнил. Теперь напиши, куда едешь.",
+        user_origins,
+        known_users,
+        reply_markup=_keyboard_for_user(user_id),
+    )
 
 
 async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
@@ -306,7 +452,7 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
         origin, dest = saved_origin, (d[0], d[1])
 
     await _safe_edit_status(status_msg, "⏳ Подбираю безопасный объезд и рисую карту...")
-    if not await _safe_chat_action(message, "upload_photo", user_origins, known_users):
+    if not await _safe_chat_action(message, "typing", user_origins, known_users):
         await _safe_delete_status(status_msg)
         return
     active_events = store.active()
@@ -345,16 +491,21 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
         )
 
     body = f"{head}\n\n{link}\n\nОтметки могли устареть или быть ложными."
-    map_png = await render_route_map(http, origin, dest, res, active_events, config.AVOID_RADIUS_M)
-    await _safe_delete_status(status_msg)
+    map_img = await render_route_map(http, origin, dest, res, active_events, config.AVOID_RADIUS_M)
 
-    if map_png:
-        photo = BufferedInputFile(map_png, filename="route.png")
+    if map_img:
+        await _safe_edit_status(status_msg, "📤 Отправляю карту...")
+        if not await _safe_chat_action(message, "upload_photo", user_origins, known_users):
+            await _safe_delete_status(status_msg)
+            return
+        photo = BufferedInputFile(map_img, filename="route.jpg")
         if len(body) <= 1024:
             await _safe_answer_photo(message, photo, body, user_origins, known_users)
         else:
             short_caption = head[:1000] + ("..." if len(head) > 1000 else "")
             if await _safe_answer_photo(message, photo, short_caption, user_origins, known_users):
                 await _safe_answer(message, body, user_origins, known_users, disable_web_page_preview=True)
+        await _safe_delete_status(status_msg)
     else:
         await _safe_answer(message, body, user_origins, known_users, disable_web_page_preview=True)
+        await _safe_delete_status(status_msg)

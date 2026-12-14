@@ -6,7 +6,6 @@ import time
 import httpx
 from aiohttp import web
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -112,11 +111,7 @@ async def main():
     tg.add_event_handler(on_message, events.NewMessage(chats=config.GROUPS, incoming=True))
 
     bot = Bot(config.BOT_TOKEN)
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Справка и как пользоваться"),
-        BotCommand(command="events", description="Активные отметки"),
-        BotCommand(command="help", description="Помощь"),
-    ])
+    await bot_module.setup_bot_ui(bot)
     dp = Dispatcher(
         store=store,
         http=http,

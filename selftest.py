@@ -358,9 +358,9 @@ def test_map_render():
                 still=still_list,
                 detoured=detoured,
             )
-            png_bytes = asyncio.run(map_render.render_route_map(None, (46.435, 30.740), (46.462, 30.748), res, events, 350))
-            assert png_bytes is not None and png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
-            img = Image.open(io.BytesIO(png_bytes))
+            img_bytes = asyncio.run(map_render.render_route_map(None, (46.435, 30.740), (46.462, 30.748), res, events, 350))
+            assert img_bytes is not None and img_bytes.startswith(b"\xff\xd8\xff")
+            img = Image.open(io.BytesIO(img_bytes))
             assert img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
 
         async def fail_tile(http, z, x, y):
@@ -505,9 +505,12 @@ def test_bot_commands_and_modes():
         asyncio.run(bot.on_text(m_pair, store, None, {}, user_origins, known_users))
         assert len(m_pair.photos) == 1
         assert "Условно безопасный проезд" in m_pair.photos[0][1]
-        assert m_pair.bot.actions == [(2002, "typing"), (2002, "upload_photo")]
+        assert m_pair.bot.actions == [(2002, "typing"), (2002, "typing"), (2002, "upload_photo")]
         assert "Ищу адреса" in m_pair.answers[0][0]
-        assert m_pair.status_messages[0].edits == ["⏳ Подбираю безопасный объезд и рисую карту..."]
+        assert m_pair.status_messages[0].edits == [
+            "⏳ Подбираю безопасный объезд и рисую карту...",
+            "📤 Отправляю карту...",
+        ]
         assert m_pair.status_messages[0].deleted is True
 
         m_free = FakeMessage("свободный запрос", user_id=4004, chat_id=4004, tg_bot=tg_bot)

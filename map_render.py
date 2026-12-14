@@ -439,7 +439,7 @@ async def render_route_map(http, origin, dest, result, events, radius_m: float) 
         final_img = Image.alpha_composite(base, markers_layer).convert("RGB")
 
         out = io.BytesIO()
-        final_img.save(out, format="PNG", optimize=True)
+        final_img.save(out, format="JPEG", quality=88, optimize=True)
         return out.getvalue()
     except Exception as exc:
         log.warning("render_route_map failed: %s: %s", type(exc).__name__, exc)
