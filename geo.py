@@ -4,6 +4,7 @@ import math
 import re
 import time
 from bisect import bisect_left
+from collections import OrderedDict
 
 import config
 
@@ -11,10 +12,13 @@ log = logging.getLogger("geo")
 
 EARTH_R = 6371008.8
 GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 PELIAS_URL = "https://api.heigit.org/pelias/v1/search"
 ARCGIS_URL = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
+ARCGIS_REVERSE_URL = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode"
 PHOTON_URL = "https://photon.komoot.io/api/"
-USER_AGENT = "OdesaRouteBot/1.0 (personal-telegram-bot)"
+PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
+USER_AGENT = "OdesaRouteBot/2.0 (personal-telegram-bot)"
 
 COARSE_PELIAS_LAYERS = {"locality", "localadmin", "county", "macrocounty", "region", "macroregion", "country"}
 COARSE_ARCGIS_TYPES = {"Locality", "Admin1", "Admin2", "Admin3", "Country", ""}
@@ -90,7 +94,47 @@ ODESSA_LANDMARKS = {
     "поскот": "Селище Котовського",
     "поселок котовского": "Селище Котовського",
     "посёлок котовского": "Селище Котовського",
+    "думская площадь": "Біржова площа",
+    "думская": "Біржова площа",
 }
+
+ODESSA_RENAMED_STREETS = (
+    (r"\bекатерининск(?:ая|ой|ую)\s+площад[иь]\b", "Європейська площа"),
+    (r"\bкатерининськ(?:а|ої|у)\s+площ[аіу]\b", "Європейська площа"),
+    (r"\bекатерининск(?:ая|ой|ую)\b", "Європейська"),
+    (r"\bкатерининськ(?:а|ої|у)\b", "Європейська"),
+    (r"\bпушкинск(?:ая|ой|ую)\b", "Італійська"),
+    (r"\bпушкінськ(?:а|ої|у)\b", "Італійська"),
+    (r"\bжуковск(?:ого|ому)\b", "Святослава Караванського"),
+    (r"\bжуковськ(?:ого|ому)\b", "Святослава Караванського"),
+    (r"\bбунин[ауе]?\b", "Політехнічна"),
+    (r"\bбунін[ауе]?\b", "Політехнічна"),
+    (r"\b(?:проспект(?:е|а|у)?\s+)?гагарин[ауе]?\b", "проспект Лесі Українки"),
+    (r"\b(?:проспект[іу]?\s+)?гагарін[ауе]?\b", "проспект Лесі Українки"),
+    (r"\bднепропетровск(?:ая|ой)\s+дорог[аиуе]?\b", "вулиця Семена Палія"),
+    (r"\bднепродорог[аиуе]?\b", "вулиця Семена Палія"),
+    (r"\bдніпропетровськ(?:а|ої)\s+дорог[аиуе]?\b", "вулиця Семена Палія"),
+    (r"\b(?:проспект(?:е|а|у)?\s+)?добровольск(?:ого|ому)\b", "проспект Володимира Великого"),
+    (r"\b(?:проспект[іу]?\s+)?добровольськ(?:ого|ому)\b", "проспект Володимира Великого"),
+    (r"\b(?:проспект(?:е|а|у)?\s+)?маршала\s+жукова\b", "проспект Небесної Сотні"),
+    (r"\b(?:проспект(?:е|а|у)?\s+)?академика\s+глушко\b", "проспект Князя Ярослава Мудрого"),
+    (r"\bглушко\b", "проспект Князя Ярослава Мудрого"),
+    (r"\bильфа\s+и\s+петрова\b", "вулиця Сім'ї Глодан"),
+    (r"\bільфа\s+[іта]\s+петрова\b", "вулиця Сім'ї Глодан"),
+    (r"\b(?:генерала\s+)?бочаров[ауе]?\b", "Героїв Оборони Одеси"),
+    (r"\bвысот?цк(?:ого|ому)\b", "Ярослава Баїса"),
+    (r"\bвисоцьк(?:ого|ому)\b", "Ярослава Баїса"),
+    (r"\bзатонск(?:ого|ому)\b", "Давида Ойстраха"),
+    (r"\bзатонськ(?:ого|ому)\b", "Давида Ойстраха"),
+    (r"\bпаустовск(?:ого|ому)\b", "28-ї Бригади"),
+    (r"\bпаустовськ(?:ого|ому)\b", "28-ї Бригади"),
+    (r"\bмахачкалинск(?:ая|ой|ую)\b", "Віталія Блажка"),
+    (r"\bалександровск(?:ий|ого|ом)\s+проспект(?:е|а|у)?\b", "проспект Українських Героїв"),
+    (r"\bолександрівськ(?:ий|ого)\s+проспект[іу]?\b", "проспект Українських Героїв"),
+    (r"\bлейтенанта\s+шмидта\b", "Олександра Станкова"),
+    (r"\b25[- ]?[йя]?\s+чапаевской\s+дивизии\b", "Інглезі"),
+    (r"\bчапаевск(?:ая|ой)\b", "Інглезі"),
+)
 
 QUERY_GENERIC_WORDS = {
     "одеса",
@@ -151,6 +195,47 @@ _nominatim_lock = asyncio.Lock()
 _last_nominatim_ts = 0.0
 _nominatim_blocked_until = 0.0
 _nominatim_last_block_code = 0
+_reverse_cache: dict[tuple[float, float], str] = {}
+
+_provider_cooldowns: dict[str, float] = {}
+CACHE_STATS = {"hits": 0, "misses": 0, "negative_hits": 0}
+PROVIDER_STATS: dict[str, dict[str, int]] = {
+    "nominatim": {"ok": 0, "err": 0, "rate_limit": 0},
+    "pelias": {"ok": 0, "err": 0, "rate_limit": 0},
+    "arcgis": {"ok": 0, "err": 0, "rate_limit": 0},
+    "photon": {"ok": 0, "err": 0, "rate_limit": 0},
+}
+
+
+class GeocodeMemoryCache:
+    def __init__(self, max_size: int = 2000, ttl_seconds: float = 7 * 86400, negative_ttl_seconds: float = 1200.0):
+        self.max_size = max_size
+        self.ttl_seconds = ttl_seconds
+        self.negative_ttl_seconds = negative_ttl_seconds
+        self._items: OrderedDict[str, tuple[tuple[float, float, str] | None, float]] = OrderedDict()
+
+    def get_entry(self, key: str, now: float | None = None) -> tuple[bool, tuple[float, float, str] | None]:
+        now = now if now is not None else time.time()
+        entry = self._items.get(key)
+        if entry is None:
+            return False, None
+        val, expires_at = entry
+        if expires_at < now:
+            self._items.pop(key, None)
+            return False, None
+        self._items.move_to_end(key)
+        return True, val
+
+    def set_entry(self, key: str, value: tuple[float, float, str] | None, now: float | None = None):
+        now = now if now is not None else time.time()
+        ttl = self.negative_ttl_seconds if value is None else self.ttl_seconds
+        self._items[key] = (value, now + ttl)
+        self._items.move_to_end(key)
+        while len(self._items) > self.max_size:
+            self._items.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 def haversine_m(lat1, lon1, lat2, lon2) -> float:
@@ -210,6 +295,42 @@ def sample_points(coords, n):
     return out
 
 
+def select_detour_waypoints(
+    origin: tuple[float, float],
+    dest: tuple[float, float],
+    route_coords: list,
+    baseline_coords: list | None = None,
+    max_points: int = 3,
+) -> list[tuple[float, float]]:
+    if len(route_coords) < 3 or max_points <= 0:
+        return []
+    ref_line = baseline_coords if (baseline_coords and len(baseline_coords) >= 2) else [[origin[1], origin[0]], [dest[1], dest[0]]]
+
+    scored: list[tuple[float, int, tuple[float, float]]] = []
+    step = max(1, len(route_coords) // 120)
+    for idx in range(1, len(route_coords) - 1, step):
+        lo, la = route_coords[idx]
+        if haversine_m(la, lo, origin[0], origin[1]) < 450 or haversine_m(la, lo, dest[0], dest[1]) < 450:
+            continue
+        deviation = min_dist_to_polyline_m(la, lo, ref_line)
+        if deviation >= 140.0:
+            scored.append((deviation, idx, (la, lo)))
+
+    if not scored:
+        return sample_points(route_coords, 1) if haversine_m(origin[0], origin[1], dest[0], dest[1]) > 1500 else []
+
+    scored.sort(key=lambda item: -item[0])
+    chosen: list[tuple[int, tuple[float, float]]] = []
+    for _, idx, pt in scored:
+        if all(haversine_m(pt[0], pt[1], c_pt[0], c_pt[1]) >= 750.0 for _, c_pt in chosen):
+            chosen.append((idx, pt))
+            if len(chosen) >= max_points:
+                break
+
+    chosen.sort(key=lambda item: item[0])
+    return [pt for _, pt in chosen]
+
+
 def _in_city_bounds(lat: float, lon: float) -> bool:
     return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1000
 
@@ -231,6 +352,15 @@ def _apply_landmark_alias(q: str) -> str:
         if key in ODESSA_LANDMARKS:
             return ODESSA_LANDMARKS[key]
     return q
+
+
+def _apply_street_renames(q: str) -> str:
+    if config.CITY_NAME.lower() not in {"одеса", "одесса", "odesa"}:
+        return q
+    s = q
+    for pattern, repl in ODESSA_RENAMED_STREETS:
+        s = re.sub(pattern, repl, s, flags=re.IGNORECASE)
+    return s
 
 
 def _fold_cyrillic(text: str) -> str:
@@ -279,11 +409,29 @@ def _ru_to_uk_query(q: str) -> str:
     return s
 
 
-async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+def _record_provider_ok(name: str):
+    PROVIDER_STATS[name]["ok"] += 1
+    _provider_cooldowns.pop(name, None)
+
+
+def _record_provider_error(name: str, status_code: int | None = None):
+    PROVIDER_STATS[name]["err"] += 1
+    if status_code in {403, 429, 502, 503, 504, 629}:
+        if status_code in {429, 629}:
+            PROVIDER_STATS[name]["rate_limit"] += 1
+        _provider_cooldowns[name] = time.monotonic() + 120.0
+
+
+def _provider_on_cooldown(name: str) -> bool:
+    until = _provider_cooldowns.get(name, 0.0)
+    return time.monotonic() < until
+
+
+async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
     global _last_nominatim_ts, _nominatim_blocked_until, _nominatim_last_block_code
     now = time.monotonic()
     if now < _nominatim_blocked_until:
-        return None, f"Nominatim: HTTP {_nominatim_last_block_code} (пауза)"
+        return None, f"Nominatim: HTTP {_nominatim_last_block_code} (пауза)", True
 
     dlat = config.CITY_RADIUS_KM / 111.0
     dlon = config.CITY_RADIUS_KM / (111.0 * math.cos(math.radians(config.CITY_LAT)))
@@ -298,35 +446,43 @@ async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | No
     headers = {"User-Agent": USER_AGENT}
     try:
         async with _nominatim_lock:
-            wait = 1.05 - (time.monotonic() - _last_nominatim_ts)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=12)
-            _last_nominatim_ts = time.monotonic()
+            now_locked = time.monotonic()
+            if now_locked < _nominatim_blocked_until:
+                return None, f"Nominatim: HTTP {_nominatim_last_block_code} (пауза)", True
+            slot_ts = max(now_locked, _last_nominatim_ts + 1.05)
+            wait = slot_ts - now_locked
+            _last_nominatim_ts = slot_ts
+
+        if wait > 0:
+            await asyncio.sleep(wait)
+        r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=12)
         if r.status_code != 200:
+            _record_provider_error("nominatim", r.status_code)
             if r.status_code in {403, 429, 629}:
                 _nominatim_blocked_until = time.monotonic() + 300.0
                 _nominatim_last_block_code = r.status_code
-            return None, f"Nominatim: HTTP {r.status_code}"
+            return None, f"Nominatim: HTTP {r.status_code}", True
         feats = r.json() or []
     except Exception as exc:
-        return None, f"Nominatim: {type(exc).__name__}"
+        _record_provider_error("nominatim")
+        return None, f"Nominatim: {type(exc).__name__}", True
     if not feats:
-        return None, "Nominatim: пусто"
+        return None, "Nominatim: пусто", False
     typed_feats = [item for item in feats if _place_type_matches(q, item.get("display_name", ""))]
     if not typed_feats:
-        return None, "Nominatim: не найдено точно"
+        return None, "Nominatim: не найдено точно", False
     f = min(
         typed_feats,
         key=lambda item: haversine_m(float(item["lat"]), float(item["lon"]), config.CITY_LAT, config.CITY_LON),
     )
     lat, lon = float(f["lat"]), float(f["lon"])
     if not _in_city_bounds(lat, lon):
-        return None, "Nominatim: далеко от города"
-    return (lat, lon, f.get("display_name", q)), ""
+        return None, "Nominatim: далеко от города", False
+    _record_provider_ok("nominatim")
+    return (lat, lon, f.get("display_name", q)), "", False
 
 
-async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
     params = {
         "text": q,
         "focus.point.lat": config.CITY_LAT,
@@ -338,12 +494,14 @@ async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
     try:
         r = await http.get(PELIAS_URL, params=params, headers=headers, timeout=12)
         if r.status_code != 200:
-            return None, f"Pelias: HTTP {r.status_code}"
+            _record_provider_error("pelias", r.status_code)
+            return None, f"Pelias: HTTP {r.status_code}", True
         feats = (r.json() or {}).get("features") or []
     except Exception as exc:
-        return None, f"Pelias: {type(exc).__name__}"
+        _record_provider_error("pelias")
+        return None, f"Pelias: {type(exc).__name__}", True
     if not feats:
-        return None, "Pelias: пусто"
+        return None, "Pelias: пусто", False
     for feat in feats:
         props = feat.get("properties") or {}
         if str(props.get("layer") or "").lower() in COARSE_PELIAS_LAYERS:
@@ -357,25 +515,30 @@ async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
         label = props.get("label") or props.get("name") or q
         if not _place_type_matches(q, label):
             continue
-        return (lat, lon, label), ""
-    return None, "Pelias: не найдено точно"
+        _record_provider_ok("pelias")
+        return (lat, lon, label), "", False
+    return None, "Pelias: не найдено точно", False
 
 
-async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
     if not config.ORS_API_KEY:
-        return None, "Pelias: нет ключа"
-    res, err = await _pelias_once(http, q)
+        return None, "Pelias: нет ключа", False
+    if _provider_on_cooldown("pelias"):
+        return None, "Pelias: пауза", True
+    res, err, transient = await _pelias_once(http, q)
     if res is not None:
-        return res, ""
-    uk_q = _ru_to_uk_query(q)
-    if uk_q != q:
-        res_uk, _ = await _pelias_once(http, uk_q)
-        if res_uk is not None:
-            return res_uk, ""
-    return None, err
+        return res, "", False
+    if not transient:
+        uk_q = _ru_to_uk_query(q)
+        if uk_q != q:
+            res_uk, _, transient_uk = await _pelias_once(http, uk_q)
+            if res_uk is not None:
+                return res_uk, "", False
+            transient = transient or transient_uk
+    return None, err, transient
 
 
-async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
     params = {
         "SingleLine": q,
         "location": f"{config.CITY_LON},{config.CITY_LAT}",
@@ -387,12 +550,14 @@ async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
     try:
         r = await http.get(ARCGIS_URL, params=params, timeout=12)
         if r.status_code != 200:
-            return None, f"ArcGIS: HTTP {r.status_code}"
+            _record_provider_error("arcgis", r.status_code)
+            return None, f"ArcGIS: HTTP {r.status_code}", True
         cands = (r.json() or {}).get("candidates") or []
     except Exception as exc:
-        return None, f"ArcGIS: {type(exc).__name__}"
+        _record_provider_error("arcgis")
+        return None, f"ArcGIS: {type(exc).__name__}", True
     if not cands:
-        return None, "ArcGIS: пусто"
+        return None, "ArcGIS: пусто", False
     for cand in cands:
         score = float(cand.get("score") or 0)
         addr_type = str((cand.get("attributes") or {}).get("Addr_type") or "")
@@ -407,23 +572,28 @@ async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
         label = cand.get("address") or q
         if not _place_type_matches(q, label):
             continue
-        return (lat, lon, label), ""
-    return None, "ArcGIS: не найдено точно"
+        _record_provider_ok("arcgis")
+        return (lat, lon, label), "", False
+    return None, "ArcGIS: не найдено точно", False
 
 
-async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
-    res, err = await _arcgis_once(http, q)
+async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
+    if _provider_on_cooldown("arcgis"):
+        return None, "ArcGIS: пауза", True
+    res, err, transient = await _arcgis_once(http, q)
     if res is not None:
-        return res, ""
-    uk_q = _ru_to_uk_query(q)
-    if uk_q != q:
-        res_uk, _ = await _arcgis_once(http, uk_q)
-        if res_uk is not None:
-            return res_uk, ""
-    return None, err
+        return res, "", False
+    if not transient:
+        uk_q = _ru_to_uk_query(q)
+        if uk_q != q:
+            res_uk, _, transient_uk = await _arcgis_once(http, uk_q)
+            if res_uk is not None:
+                return res_uk, "", False
+            transient = transient or transient_uk
+    return None, err, transient
 
 
-async def _photon_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _photon_once(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
     params = {
         "q": q,
         "lat": config.CITY_LAT,
@@ -434,13 +604,15 @@ async def _photon_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
     try:
         r = await http.get(PHOTON_URL, params=params, headers=headers, timeout=12)
         if r.status_code != 200:
-            return None, f"Photon: HTTP {r.status_code}"
+            _record_provider_error("photon", r.status_code)
+            return None, f"Photon: HTTP {r.status_code}", True
         data = r.json() or {}
         feats = data.get("features") or []
     except Exception as exc:
-        return None, f"Photon: {type(exc).__name__}"
+        _record_provider_error("photon")
+        return None, f"Photon: {type(exc).__name__}", True
     if not feats:
-        return None, "Photon: пусто"
+        return None, "Photon: пусто", False
     for feat in feats:
         coords = (feat.get("geometry") or {}).get("coordinates") or []
         if len(coords) < 2:
@@ -453,45 +625,260 @@ async def _photon_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
         label = ", ".join(str(p) for p in label_parts if p) or q
         if not _place_type_matches(q, label):
             continue
-        return (lat, lon, label), ""
-    return None, "Photon: далеко от города"
+        _record_provider_ok("photon")
+        return (lat, lon, label), "", False
+    return None, "Photon: далеко от города", False
 
 
-async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
-    res, err = await _photon_once(http, q)
+async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str, bool]:
+    if _provider_on_cooldown("photon"):
+        return None, "Photon: пауза", True
+    res, err, transient = await _photon_once(http, q)
     if res is not None:
-        return res, ""
-    uk_q = _ru_to_uk_query(q)
-    if uk_q != q:
-        res_uk, _ = await _photon_once(http, uk_q)
-        if res_uk is not None:
-            return res_uk, ""
-    return None, err
+        return res, "", False
+    if not transient:
+        uk_q = _ru_to_uk_query(q)
+        if uk_q != q:
+            res_uk, _, transient_uk = await _photon_once(http, uk_q)
+            if res_uk is not None:
+                return res_uk, "", False
+            transient = transient or transient_uk
+    return None, err, transient
 
 
-async def geocode_detailed(http, text, cache) -> tuple[tuple[float, float, str] | None, str]:
-    q = _apply_landmark_alias(_normalize_ru_cases((text or "").strip()))
-    if not q:
-        return None, "пустой запрос"
-    if config.CITY_NAME.lower() not in q.lower():
-        q = f"{q}, {config.CITY_NAME}"
-    key = q.lower()
+def _cache_get(cache, key: str) -> tuple[bool, tuple[float, float, str] | None]:
+    if cache is None:
+        return False, None
+    if isinstance(cache, GeocodeMemoryCache):
+        return cache.get_entry(key)
     if key in cache:
-        return cache[key], ""
+        return True, cache[key]
+    return False, None
+
+
+def _cache_set(cache, key: str, value: tuple[float, float, str] | None):
+    if cache is None:
+        return
+    if isinstance(cache, GeocodeMemoryCache):
+        cache.set_entry(key, value)
+    elif value is not None:
+        cache[key] = value
+
+
+def _provider_order():
+    if config.ORS_API_KEY:
+        return (_pelias_search, _photon_search, _arcgis_search, _nominatim_search)
+    return (_photon_search, _arcgis_search, _nominatim_search, _pelias_search)
+
+
+async def geocode_detailed(http, text, cache, storage=None) -> tuple[tuple[float, float, str] | None, str]:
+    raw_clean = _normalize_ru_cases((text or "").strip())
+    if not raw_clean:
+        return None, "пустой запрос"
+
+    renamed = _apply_street_renames(raw_clean)
+    primary = _apply_landmark_alias(renamed)
+    if config.CITY_NAME.lower() not in primary.lower():
+        primary = f"{primary}, {config.CITY_NAME}"
+
+    key = primary.lower()
+    found_mem, mem_val = _cache_get(cache, key)
+    if found_mem:
+        CACHE_STATS["hits"] += 1
+        if mem_val is None:
+            CACHE_STATS["negative_hits"] += 1
+            return None, "не найдено (кэш)"
+        return mem_val, ""
+
+    if storage is not None:
+        found_db, db_val = await storage.get_geocode_cache(key)
+        if found_db:
+            CACHE_STATS["hits"] += 1
+            _cache_set(cache, key, db_val)
+            if db_val is None:
+                CACHE_STATS["negative_hits"] += 1
+                return None, "не найдено (кэш)"
+            return db_val, ""
+
+    CACHE_STATS["misses"] += 1
+    candidates = [primary]
+    fallback_old = _apply_landmark_alias(raw_clean)
+    if config.CITY_NAME.lower() not in fallback_old.lower():
+        fallback_old = f"{fallback_old}, {config.CITY_NAME}"
+    if fallback_old.lower() != key:
+        candidates.append(fallback_old)
 
     errors = []
-    for search_fn in (_nominatim_search, _pelias_search, _arcgis_search, _photon_search):
-        res, err = await search_fn(http, q)
-        if res is not None:
-            cache[key] = res
-            return res, ""
-        errors.append(err)
+    any_transient = False
+    for cand_query in candidates:
+        for search_fn in _provider_order():
+            res, err, transient = await search_fn(http, cand_query)
+            if res is not None:
+                _cache_set(cache, key, res)
+                if storage is not None:
+                    await storage.set_geocode_cache(
+                        key,
+                        res,
+                        ttl_seconds=config.GEOCODE_CACHE_TTL_HOURS * 3600,
+                        max_entries=config.GEOCODE_CACHE_MAX_SIZE,
+                    )
+                return res, ""
+            if cand_query == primary:
+                errors.append(err)
+            any_transient = any_transient or transient
+
+    if not any_transient:
+        _cache_set(cache, key, None)
+        if storage is not None:
+            await storage.set_geocode_cache(
+                key,
+                None,
+                ttl_seconds=1200.0,
+                max_entries=config.GEOCODE_CACHE_MAX_SIZE,
+            )
 
     reason = "; ".join(errors)
-    log.warning("geocode failed for %r: %s", q, reason)
+    log.warning("geocode failed for %r: %s", primary, reason)
     return None, reason
 
 
-async def geocode(http, text, cache):
-    res, _ = await geocode_detailed(http, text, cache)
+async def geocode(http, text, cache, storage=None):
+    res, _ = await geocode_detailed(http, text, cache, storage=storage)
     return res
+
+
+def short_place_label(label: str, fallback: str = "") -> str:
+    raw = " ".join((label or "").split()).strip()
+    if not raw:
+        return fallback
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    skip_words = (
+        "україна",
+        "украина",
+        "ukraine",
+        "область",
+        "обл.",
+        "район",
+        "р-н",
+        "міська громада",
+        "громада",
+        "одеса",
+        "одесса",
+        "odesa",
+        "odessa",
+    )
+    filtered = []
+    for part in parts:
+        low = part.lower()
+        if re.fullmatch(r"\d{5}", low):
+            continue
+        if any(word == low or (word in low and word in {"україна", "украина", "ukraine", "область", "район", "громада"}) for word in skip_words):
+            continue
+        if low in {"одеса", "одесса", "odesa", "odessa"} and filtered:
+            continue
+        filtered.append(part)
+    chosen = filtered if filtered else parts
+    if len(chosen) >= 2 and (len(chosen[0]) <= 6 or chosen[0].isdigit() or chosen[1].isdigit() or re.match(r"^\d+[а-яa-z/-]*$", chosen[1], re.IGNORECASE)):
+        if chosen[0].isdigit() or re.match(r"^\d+[а-яa-z/-]*$", chosen[0], re.IGNORECASE):
+            return f"{chosen[1]}, {chosen[0]}"
+        return f"{chosen[0]}, {chosen[1]}"
+    if len(chosen) >= 2 and any(k in chosen[1].lower() for k in ("вул", "улиц", "просп", "бульв", "пров", "пер", "площ")):
+        return f"{chosen[0]}, {chosen[1]}"
+    return chosen[0] if chosen else (fallback or raw)
+
+
+async def _reverse_arcgis(http, lat: float, lon: float) -> str:
+    params = {
+        "location": f"{lon},{lat}",
+        "f": "json",
+        "langCode": "uk",
+    }
+    try:
+        resp = await http.get(ARCGIS_REVERSE_URL, params=params, timeout=6)
+        if resp.status_code != 200:
+            return ""
+        addr = (resp.json() or {}).get("address") or {}
+        candidate = addr.get("Address") or addr.get("ShortLabel") or addr.get("Match_addr") or ""
+        return short_place_label(candidate)
+    except Exception:
+        return ""
+
+
+async def _reverse_photon(http, lat: float, lon: float) -> str:
+    params = {"lat": lat, "lon": lon}
+    headers = {"User-Agent": USER_AGENT}
+    try:
+        resp = await http.get(PHOTON_REVERSE_URL, params=params, headers=headers, timeout=6)
+        if resp.status_code != 200:
+            return ""
+        feats = (resp.json() or {}).get("features") or []
+        if not feats:
+            return ""
+        props = feats[0].get("properties") or {}
+        street = str(props.get("street") or "").strip()
+        house = str(props.get("housenumber") or "").strip()
+        name = str(props.get("name") or "").strip()
+        if street and house:
+            return f"{street}, {house}"
+        if name and street:
+            return f"{name}, {street}"
+        return street or name or ""
+    except Exception:
+        return ""
+
+
+async def _reverse_nominatim(http, lat: float, lon: float) -> str:
+    global _last_nominatim_ts, _nominatim_blocked_until, _nominatim_last_block_code
+    if time.monotonic() < _nominatim_blocked_until:
+        return ""
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "format": "json",
+        "zoom": 18,
+        "accept-language": "uk,ru",
+    }
+    headers = {"User-Agent": USER_AGENT}
+    try:
+        async with _nominatim_lock:
+            now_locked = time.monotonic()
+            if now_locked < _nominatim_blocked_until:
+                return ""
+            slot_ts = max(now_locked, _last_nominatim_ts + 1.05)
+            wait = slot_ts - now_locked
+            _last_nominatim_ts = slot_ts
+        if wait > 0:
+            await asyncio.sleep(wait)
+        resp = await http.get(NOMINATIM_REVERSE_URL, params=params, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            if resp.status_code in {403, 429, 629}:
+                _nominatim_blocked_until = time.monotonic() + 300.0
+                _nominatim_last_block_code = resp.status_code
+            return ""
+        data = resp.json() or {}
+        addr = data.get("address") or {}
+        road = str(addr.get("road") or "").strip()
+        house = str(addr.get("house_number") or "").strip()
+        if road and house:
+            return f"{road}, {house}"
+        if road:
+            return road
+        return short_place_label(data.get("display_name") or "")
+    except Exception:
+        return ""
+
+
+async def reverse_geocode(http, lat: float, lon: float) -> str:
+    if http is None:
+        return ""
+    key = (round(lat, 4), round(lon, 4))
+    if key in _reverse_cache:
+        return _reverse_cache[key]
+    for fn in (_reverse_arcgis, _reverse_photon, _reverse_nominatim):
+        label = await fn(http, lat, lon)
+        if label:
+            _reverse_cache[key] = label
+            if len(_reverse_cache) > 512:
+                _reverse_cache.pop(next(iter(_reverse_cache)))
+            return label
+    return ""

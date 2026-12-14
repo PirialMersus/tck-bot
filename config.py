@@ -9,6 +9,13 @@ def _ints(value: str) -> list[int]:
     return [int(x) for x in value.replace(" ", "").split(",") if x]
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 TG_API_ID = int(os.getenv("TG_API_ID") or 0)
 TG_API_HASH = os.getenv("TG_API_HASH", "")
 TG_SESSION = os.getenv("TG_SESSION", "")
@@ -16,10 +23,13 @@ GROUPS = _ints(os.getenv("GROUPS", ""))
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID") or 0)
+RESTRICT_TO_ALLOWED_USER = _bool("RESTRICT_TO_ALLOWED_USER", False)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
 ORS_API_KEY = os.getenv("ORS_API_KEY", "")
+OSRM_BASE_URL = os.getenv("OSRM_BASE_URL", "https://router.project-osrm.org/route/v1/driving").rstrip("/")
 
 CITY_NAME = os.getenv("CITY_NAME", "Одеса")
 CITY_LAT = float(os.getenv("CITY_LAT") or 46.4825)
@@ -27,5 +37,11 @@ CITY_LON = float(os.getenv("CITY_LON") or 30.7233)
 CITY_RADIUS_KM = float(os.getenv("CITY_RADIUS_KM") or 40)
 
 TTL_MINUTES = int(os.getenv("TTL_MINUTES") or 60)
+CHECKPOINT_TTL_MINUTES = int(os.getenv("CHECKPOINT_TTL_MINUTES") or 90)
 AVOID_RADIUS_M = int(os.getenv("AVOID_RADIUS_M") or 350)
 WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+REQUIRE_WEBAPP_AUTH = _bool("REQUIRE_WEBAPP_AUTH", bool(BOT_TOKEN))
+
+DB_PATH = os.getenv("DB_PATH", "data/bot_state.db")
+GEOCODE_CACHE_MAX_SIZE = int(os.getenv("GEOCODE_CACHE_MAX_SIZE") or 2000)
+GEOCODE_CACHE_TTL_HOURS = int(os.getenv("GEOCODE_CACHE_TTL_HOURS") or 168)

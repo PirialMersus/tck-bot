@@ -1,12 +1,12 @@
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass
 
 import config
-from geo import circle_ring, haversine_m, min_dist_to_polyline_m
+from geo import _point_segment_m, circle_ring, haversine_m, min_dist_to_polyline_m
 
-OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
 ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson"
 
 log = logging.getLogger("routing")
@@ -38,24 +38,56 @@ async def _osrm(http, origin, dest, alternatives: bool = False) -> list[Route]:
 
 async def _osrm_points(http, points: list[tuple[float, float]], alternatives: bool = False) -> list[Route]:
     coords_part = ";".join(f"{lon},{lat}" for lat, lon in points)
-    url = f"{OSRM_URL}/{coords_part}"
+    url = f"{config.OSRM_BASE_URL}/{coords_part}"
     params = {
         "overview": "full",
         "geometries": "geojson",
         "alternatives": "3" if (alternatives and len(points) == 2) else "false",
     }
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            r = await http.get(url, params=params, timeout=25)
+            if r.status_code in {429, 502, 503, 504}:
+                if attempt < 2:
+                    await asyncio.sleep(0.6 * (2**attempt))
+                    continue
+                raise RouteError(f"OSRM HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code != 200:
+                raise RouteError(f"OSRM HTTP {r.status_code}: {r.text[:200]}")
+            routes = r.json().get("routes") or []
+            if not routes:
+                raise RouteError("Маршрут не найден.")
+            return [Route(rt["distance"], rt["duration"], rt["geometry"]["coordinates"]) for rt in routes]
+        except RouteError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (2**attempt))
+                continue
+    raise RouteError(f"OSRM error: {type(last_exc).__name__}: {last_exc}")
+
+
+async def _ors_basic_route(http, origin, dest) -> Route | None:
+    if not config.ORS_API_KEY:
+        return None
+    body = {"coordinates": [[origin[1], origin[0]], [dest[1], dest[0]]]}
+    headers = {"Authorization": config.ORS_API_KEY, "Content-Type": "application/json"}
     try:
-        r = await http.get(url, params=params, timeout=30)
+        r = await http.post(ORS_URL, json=body, headers=headers, timeout=25)
         if r.status_code != 200:
-            raise RouteError(f"OSRM HTTP {r.status_code}: {r.text[:200]}")
-        routes = r.json().get("routes") or []
-        if not routes:
-            raise RouteError("Маршрут не найден.")
-    except RouteError:
-        raise
+            return None
+        features = r.json().get("features") or []
+        if not features:
+            return None
+        feat = features[0]
+        summary = feat["properties"]["summary"]
+        coords = feat["geometry"]["coordinates"]
+        return Route(float(summary["distance"]), float(summary["duration"]), coords)
     except Exception as exc:
-        raise RouteError(f"OSRM error: {type(exc).__name__}: {exc}")
-    return [Route(rt["distance"], rt["duration"], rt["geometry"]["coordinates"]) for rt in routes]
+        log.warning("ORS basic fallback error: %s", type(exc).__name__)
+        return None
 
 
 async def _ors_post_avoid(http, origin, dest, polygons: list) -> Route | None:
@@ -98,10 +130,15 @@ def _build_avoid_polygons(
     radius_m: float,
     endpoint_radius_m: float | None = None,
     endpoint_zone_m: float = 0.0,
+    baseline_coords: list | None = None,
 ) -> list:
-    mid_lat = (origin[0] + dest[0]) / 2
-    mid_lon = (origin[1] + dest[1]) / 2
-    ordered = sorted(events, key=lambda e: haversine_m(mid_lat, mid_lon, e.lat, e.lon))
+    if baseline_coords and len(baseline_coords) >= 2:
+        ordered = sorted(events, key=lambda e: min_dist_to_polyline_m(e.lat, e.lon, baseline_coords))
+    else:
+        ordered = sorted(
+            events,
+            key=lambda e: _point_segment_m(e.lat, e.lon, origin[0], origin[1], dest[0], dest[1]),
+        )
     polygons = []
     for e in ordered[:40]:
         d_orig = haversine_m(origin[0], origin[1], e.lat, e.lon)
@@ -115,10 +152,18 @@ def _build_avoid_polygons(
     return polygons
 
 
-async def _ors_avoid_route(http, origin, dest, events, radius_m: float, hits=None) -> Route | None:
+async def _ors_avoid_route(
+    http,
+    origin,
+    dest,
+    events,
+    radius_m: float,
+    hits=None,
+    baseline_coords: list | None = None,
+) -> Route | None:
     if not config.ORS_API_KEY or not events:
         return None
-    polygons = _build_avoid_polygons(origin, dest, events, radius_m)
+    polygons = _build_avoid_polygons(origin, dest, events, radius_m, baseline_coords=baseline_coords)
     if polygons:
         route = await _ors_post_avoid(http, origin, dest, polygons)
         if route is not None:
@@ -126,13 +171,21 @@ async def _ors_avoid_route(http, origin, dest, events, radius_m: float, hits=Non
 
     end_r = max(120.0, radius_m * 0.55)
     zone_m = max(radius_m * 3.5, 1100.0)
-    adaptive_polys = _build_avoid_polygons(origin, dest, events, radius_m, endpoint_radius_m=end_r, endpoint_zone_m=zone_m)
+    adaptive_polys = _build_avoid_polygons(
+        origin,
+        dest,
+        events,
+        radius_m,
+        endpoint_radius_m=end_r,
+        endpoint_zone_m=zone_m,
+        baseline_coords=baseline_coords,
+    )
     if adaptive_polys:
         route = await _ors_post_avoid(http, origin, dest, adaptive_polys)
         if route is not None:
             return route
 
-    shrunk_polys = _build_avoid_polygons(origin, dest, events, end_r)
+    shrunk_polys = _build_avoid_polygons(origin, dest, events, end_r, baseline_coords=baseline_coords)
     if shrunk_polys:
         route = await _ors_post_avoid(http, origin, dest, shrunk_polys)
         if route is not None:
@@ -141,7 +194,7 @@ async def _ors_avoid_route(http, origin, dest, events, radius_m: float, hits=Non
     if hits and len(hits) > 1:
         for skipped in hits[:4]:
             subset = [e for e in events if e is not skipped]
-            sub_polys = _build_avoid_polygons(origin, dest, subset, radius_m)
+            sub_polys = _build_avoid_polygons(origin, dest, subset, radius_m, baseline_coords=baseline_coords)
             if sub_polys:
                 route = await _ors_post_avoid(http, origin, dest, sub_polys)
                 if route is not None:
@@ -217,6 +270,21 @@ def _min_clearance_m(coords, still) -> float:
     return min(min_dist_to_polyline_m(e.lat, e.lon, coords) for e in still)
 
 
+def _route_risk_score(coords, still, now: float | None = None) -> float:
+    if not still:
+        return 0.0
+    now = now if now is not None else time.time()
+    total = 0.0
+    for ev in still:
+        age_min = max(0.0, (now - ev.ts) / 60.0)
+        freshness = max(0.35, 1.0 - age_min / 90.0)
+        conf = min(1.8, 1.0 + 0.25 * max(0, getattr(ev, "confirmations", 1) - 1))
+        dist = min_dist_to_polyline_m(ev.lat, ev.lon, coords)
+        proximity = 1.0 + max(0.0, 1.0 - dist / 400.0)
+        total += freshness * conf * proximity
+    return total
+
+
 def _is_better_route(
     current_route: Route,
     current_still: list,
@@ -229,9 +297,22 @@ def _is_better_route(
         return True
     if len(cand_still) > len(current_still):
         return False
+    if not current_still:
+        if cand_route.duration_s < current_route.duration_s * 0.96:
+            return True
+        if abs(cand_route.duration_s - current_route.duration_s) <= max(30.0, current_route.duration_s * 0.04):
+            return cand_route.distance_m < current_route.distance_m
+        return False
+
+    cur_risk = _route_risk_score(current_route.coords, current_still)
+    cand_risk = _route_risk_score(cand_route.coords, cand_still)
+    dist_ok = cand_route.distance_m <= max(current_route.distance_m * 1.9, current_route.distance_m + 3000.0)
+    if cand_risk < cur_risk * 0.85 and dist_ok:
+        return True
+
     cur_clear = _min_clearance_m(current_route.coords, current_still)
     cand_clear = _min_clearance_m(cand_route.coords, cand_still)
-    if cand_clear >= cur_clear + 100.0 and cand_route.distance_m <= max(current_route.distance_m * 1.9, current_route.distance_m + 3000.0):
+    if cand_clear >= cur_clear + 100.0 and dist_ok:
         return True
     if abs(cand_clear - cur_clear) < 30.0 and cand_route.duration_s < current_route.duration_s * 0.92:
         return True
@@ -246,12 +327,17 @@ async def _osrm_via_detour(http, origin, dest, base: Route, best_route: Route, b
     current_route = best_route
     current_still = best_still
     improved = False
+    probe_sem = asyncio.Semaphore(4)
 
     for _step in range(3):
         if not current_still:
             break
         probe_list = []
-        for target in current_still[:3]:
+        prioritized_still = sorted(
+            current_still,
+            key=lambda ev: -_route_risk_score(current_route.coords, [ev]),
+        )
+        for target in prioritized_still[:3]:
             for cand in _candidate_via_points_for_hit(origin, dest, current_route.coords, target, all_events, radius_m):
                 wps = _insert_waypoint_ordered(current_wps, cand)
                 probe_list.append(wps)
@@ -259,13 +345,14 @@ async def _osrm_via_detour(http, origin, dest, base: Route, best_route: Route, b
             break
 
         async def probe(wps):
-            try:
-                routes = await _osrm_points(http, wps, alternatives=False)
-                return wps, routes[0]
-            except RouteError:
-                return wps, None
+            async with probe_sem:
+                try:
+                    routes = await _osrm_points(http, wps, alternatives=False)
+                    return wps, routes[0]
+                except RouteError:
+                    return wps, None
 
-        results = await asyncio.gather(*(probe(wps) for wps in probe_list[:12]))
+        results = await asyncio.gather(*(probe(wps) for wps in probe_list[:8]))
         step_best_wps = None
         step_best_route = current_route
         step_best_still = current_still
@@ -303,7 +390,14 @@ def _pick_better(current_route: Route, current_still: list, cand_route: Route | 
 
 async def build_route(http, origin, dest, events, radius_m=None) -> Result:
     radius_m = radius_m or config.AVOID_RADIUS_M
-    routes = await _osrm(http, origin, dest, alternatives=bool(events))
+    try:
+        routes = await _osrm(http, origin, dest, alternatives=bool(events))
+    except RouteError:
+        fallback_base = await _ors_basic_route(http, origin, dest)
+        if fallback_base is None:
+            raise
+        routes = [fallback_base]
+
     base = routes[0]
     hits = events_near(base.coords, events, radius_m)
     if not hits:
@@ -316,7 +410,15 @@ async def build_route(http, origin, dest, events, radius_m=None) -> Result:
         best_route, best_still = _pick_better(best_route, best_still, alt, still)
 
     if best_still:
-        ors_route = await _ors_avoid_route(http, origin, dest, events, radius_m, hits=best_still)
+        ors_route = await _ors_avoid_route(
+            http,
+            origin,
+            dest,
+            events,
+            radius_m,
+            hits=best_still,
+            baseline_coords=base.coords,
+        )
         if ors_route is not None:
             ors_still = events_near(ors_route.coords, events, radius_m)
             best_route, best_still = _pick_better(best_route, best_still, ors_route, ors_still)

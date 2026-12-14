@@ -1,0 +1,1178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Карта активных отметок</title>
+<link rel="stylesheet" href="/assets/leaflet.css">
+<script src="https://telegram.org/js/telegram-web-app.js" async></script>
+<script src="/assets/leaflet.js"></script>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #111827;
+    --border: #1e293b;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --btn-bg: #1e293b;
+    --btn-border: #334155;
+    --btn-text: #e2e8f0;
+    --input-bg: #0b1220;
+    --accent: #2563eb;
+    --accent-border: #3b82f6;
+    --accent-text: #ffffff;
+    --shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  body.theme-light {
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #475569;
+    --btn-bg: #f1f5f9;
+    --btn-border: #cbd5e1;
+    --btn-text: #1e293b;
+    --input-bg: #ffffff;
+    --shadow: 0 6px 20px rgba(15, 23, 42, 0.16);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+  }
+  .toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: calc(8px + var(--safe-top)) 12px 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    z-index: 1000;
+    flex: 0 0 auto;
+  }
+  .status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .stats {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .top-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .filters {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .btn {
+    flex: 1 1 0;
+    min-height: 40px;
+    border: 1px solid var(--btn-border);
+    background: var(--btn-bg);
+    color: var(--btn-text);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+  .btn.compact {
+    flex: 0 0 auto;
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  .btn.active {
+    background: var(--accent);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+  .btn.primary {
+    background: #16a34a;
+    border-color: #22c55e;
+    color: #ffffff;
+  }
+  .icon-btn {
+    flex: 0 0 auto;
+    width: 38px;
+    min-height: 38px;
+    padding: 0;
+    border-radius: 10px;
+    border: 1px solid var(--btn-border);
+    background: var(--btn-bg);
+    color: var(--btn-text);
+    font-size: 17px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .icon-btn.spinning span {
+    display: inline-block;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .error-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #991b1b;
+    color: #fef2f2;
+    font-size: 12px;
+    font-weight: 600;
+    z-index: 990;
+  }
+  .error-banner.visible {
+    display: flex;
+  }
+  .error-banner button {
+    background: rgba(255, 255, 255, 0.2);
+    border: 0;
+    color: #ffffff;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .route-drawer {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    z-index: 999;
+    flex: 0 0 auto;
+  }
+  .route-drawer.open {
+    display: flex;
+  }
+  .route-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .route-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 38px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--btn-border);
+    background: var(--input-bg);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .route-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .radius-group {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+  .route-summary {
+    font-size: 12px;
+    line-height: 1.4;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(37, 99, 235, 0.12);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    display: none;
+  }
+  .route-summary.visible {
+    display: block;
+  }
+  .route-links {
+    display: flex;
+    gap: 10px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+  }
+  .route-links a {
+    color: #3b82f6;
+    font-weight: 600;
+    text-decoration: none;
+    font-size: 12px;
+  }
+  .map-wrap {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 240px;
+    width: 100%;
+  }
+  #map {
+    position: absolute;
+    inset: 0;
+    background: var(--bg);
+  }
+  .map-controls {
+    position: absolute;
+    right: 12px;
+    bottom: calc(16px + var(--safe-bottom));
+    z-index: 800;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ctrl-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    border: 1px solid var(--btn-border);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 20px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ctrl-btn.locating {
+    border-color: var(--accent-border);
+    color: var(--accent-border);
+  }
+  .legend-wrap {
+    position: absolute;
+    left: 12px;
+    bottom: calc(16px + var(--safe-bottom));
+    z-index: 800;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    max-width: calc(100vw - 84px);
+  }
+  .legend-toggle {
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid var(--btn-border);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+  }
+  .legend-box {
+    display: none;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--btn-border);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: var(--shadow);
+  }
+  .legend-box.open {
+    display: block;
+  }
+  .legend-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .legend-row:last-child {
+    margin-bottom: 0;
+  }
+  .dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    flex: 0 0 auto;
+  }
+  .dot-van { background: #dc2626; }
+  .dot-patrol { background: #ea580c; }
+  .dot-bp { background: #7e22ce; border-radius: 3px; transform: rotate(45deg); }
+  .empty-card {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 750;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 18px;
+    text-align: center;
+    box-shadow: var(--shadow);
+    max-width: 85%;
+    display: none;
+  }
+  .empty-card.visible {
+    display: block;
+  }
+  .empty-title {
+    font-size: 15px;
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+  .empty-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .route-sheet {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: calc(14px + var(--safe-bottom));
+    z-index: 900;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px;
+    box-shadow: var(--shadow);
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .route-sheet.visible {
+    display: flex;
+  }
+  .route-sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .route-sheet-title {
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .route-sheet-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .route-sheet-close {
+    border: 0;
+    background: var(--btn-bg);
+    color: var(--text);
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    font-size: 16px;
+    cursor: pointer;
+  }
+  .route-sheet-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .route-go-btn {
+    flex: 1 1 0;
+    min-height: 44px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 0 10px;
+  }
+  .route-go-btn.secondary {
+    background: var(--btn-bg);
+    color: var(--text);
+    border: 1px solid var(--btn-border);
+  }
+  .route-go-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .toast {
+    position: absolute;
+    left: 50%;
+    top: 14px;
+    transform: translateX(-50%);
+    z-index: 960;
+    background: rgba(15, 23, 42, 0.92);
+    color: #f8fafc;
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 600;
+    display: none;
+    max-width: 90%;
+    text-align: center;
+    box-shadow: var(--shadow);
+  }
+  .toast.visible {
+    display: block;
+  }
+  .marker-badge {
+    position: relative;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.42);
+  }
+  .marker-tck { background: #dc2626; }
+  .marker-patrol { background: #ea580c; }
+  .marker-bp { background: #7e22ce; border-radius: 6px; transform: rotate(45deg); }
+  .marker-bp span.glyph { transform: rotate(-45deg); display: inline-block; }
+  .marker-fresh { box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.34), 0 2px 8px rgba(0,0,0,0.42); }
+  .marker-bp.marker-fresh { box-shadow: 0 0 0 4px rgba(126, 34, 206, 0.34), 0 2px 8px rgba(0,0,0,0.42); }
+  .marker-aged { opacity: 0.6; }
+  .marker-count {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    background: #0f172a;
+    color: #ffffff;
+    border: 1px solid #ffffff;
+    border-radius: 10px;
+    padding: 0 4px;
+    font-size: 10px;
+    line-height: 14px;
+  }
+  .endpoint-badge {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+  }
+  .endpoint-a { background: #2563eb; }
+  .endpoint-b { background: #0f172a; }
+  .user-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #2563eb;
+    border: 3px solid #ffffff;
+    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.28);
+  }
+  .leaflet-popup-content {
+    font-size: 13px;
+    line-height: 1.45;
+    color: #0f172a;
+  }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <div class="status-row">
+    <div class="stats" id="stats">Загрузка отметок...</div>
+    <div class="top-actions">
+      <button class="btn compact" id="toggleRouteBtn">🧭 Маршрут</button>
+      <button class="icon-btn" id="refreshBtn" title="Обновить"><span>↻</span></button>
+    </div>
+  </div>
+  <div class="filters">
+    <button class="btn active" data-filter="all" id="filterAll">Все</button>
+    <button class="btn" data-filter="tck" id="filterTck">ТЦК</button>
+    <button class="btn" data-filter="checkpoint" id="filterBp">Блокпосты</button>
+  </div>
+</div>
+
+<div class="error-banner" id="errorBanner">
+  <span id="errorText">Не удалось обновить отметки</span>
+  <button id="retryBtn">Повторить</button>
+</div>
+
+<div class="route-drawer" id="routeDrawer">
+  <div class="route-row">
+    <input class="route-input" id="originInput" placeholder="Откуда (адрес или тап на карту)">
+    <button class="btn compact" id="pickOriginBtn" title="Выбрать на карте">📍 А</button>
+    <button class="btn compact" id="geoBtn" title="Моё местоположение">🎯</button>
+  </div>
+  <div class="route-row">
+    <input class="route-input" id="destInput" placeholder="Куда (адрес или тап на карту)">
+    <button class="btn compact" id="pickDestBtn" title="Выбрать на карте">🏁 Б</button>
+  </div>
+  <div class="route-controls">
+    <div class="radius-group">
+      <span style="font-size:12px;color:var(--muted)">Радиус:</span>
+      <button class="btn compact r-btn" data-radius="200">200м</button>
+      <button class="btn compact r-btn active" data-radius="350">350м</button>
+      <button class="btn compact r-btn" data-radius="500">500м</button>
+    </div>
+    <div style="display:flex;gap:6px">
+      <button class="btn compact" id="clearRouteBtn">Сброс</button>
+      <button class="btn compact primary" id="buildRouteBtn">Построить</button>
+    </div>
+  </div>
+  <div class="route-summary" id="routeSummary"></div>
+</div>
+
+<div class="map-wrap">
+  <div id="map"></div>
+  <div class="toast" id="toast"></div>
+  <div class="empty-card" id="emptyCard">
+    <div class="empty-title">✅ Активных отметок нет</div>
+    <div class="empty-sub" id="emptySub">Мониторинг работает в штатном режиме</div>
+  </div>
+  <div class="legend-wrap" id="legendWrap">
+    <div class="legend-box" id="legendBox">
+      <div class="legend-row"><span class="dot dot-van"></span><span><b>Т</b> — микроавтобус ТЦК</span></div>
+      <div class="legend-row"><span class="dot dot-patrol"></span><span><b>П</b> — патруль ТЦК</span></div>
+      <div class="legend-row"><span class="dot dot-bp"></span><span><b>Б</b> — блокпост</span></div>
+      <div class="legend-row"><span style="font-size:11px;color:var(--muted)">Яркое кольцо — до 15 мин, бледное — старше 40 мин. Нажмите на карту для выбора точки.</span></div>
+    </div>
+    <button class="legend-toggle" id="legendToggle">Легенда</button>
+  </div>
+  <div class="map-controls" id="mapControls">
+    <button class="ctrl-btn" id="locateBtn" title="Где я">🎯</button>
+    <button class="ctrl-btn" id="zoomInBtn" title="Приблизить">+</button>
+    <button class="ctrl-btn" id="zoomOutBtn" title="Отдалить">−</button>
+  </div>
+  <div class="route-sheet" id="routeSheet">
+    <div class="route-sheet-head">
+      <div>
+        <div class="route-sheet-title" id="routeSheetTitle">Точка назначения</div>
+        <div class="route-sheet-sub" id="routeSheetSub">Нажмите, чтобы построить маршрут</div>
+      </div>
+      <button class="route-sheet-close" id="routeSheetClose">✕</button>
+    </div>
+    <div class="route-sheet-actions">
+      <button class="route-go-btn" id="routeGoChatBtn">📤 В чат бота</button>
+      <button class="route-go-btn secondary" id="routeGoMapBtn">🧭 На карте</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const INITIAL_DATA = __INITIAL_DATA__;
+const statsEl = document.getElementById("stats");
+const refreshBtn = document.getElementById("refreshBtn");
+const errorBanner = document.getElementById("errorBanner");
+const errorText = document.getElementById("errorText");
+const emptyCard = document.getElementById("emptyCard");
+const emptySub = document.getElementById("emptySub");
+const toastEl = document.getElementById("toast");
+const legendBox = document.getElementById("legendBox");
+const legendToggle = document.getElementById("legendToggle");
+const routeSheet = document.getElementById("routeSheet");
+const routeSheetTitle = document.getElementById("routeSheetTitle");
+const routeSheetSub = document.getElementById("routeSheetSub");
+const routeGoChatBtn = document.getElementById("routeGoChatBtn");
+const routeGoMapBtn = document.getElementById("routeGoMapBtn");
+const mapControls = document.getElementById("mapControls");
+const legendWrap = document.getElementById("legendWrap");
+
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("visible");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("visible"), 3400);
+}
+
+window.addEventListener("error", (e) => {
+  if (statsEl && !window.__MAP_READY__) {
+    statsEl.textContent = "Ошибка карты: " + (e.message || "неизвестно");
+  }
+});
+
+const tgApp = window.Telegram && window.Telegram.WebApp;
+function applyTheme() {
+  const isLight = tgApp && tgApp.colorScheme === "light";
+  document.body.classList.toggle("theme-light", Boolean(isLight));
+  const tp = (tgApp && tgApp.themeParams) || {};
+  const root = document.documentElement.style;
+  if (tp.bg_color) root.setProperty("--bg", tp.bg_color);
+  if (tp.secondary_bg_color) root.setProperty("--panel", tp.secondary_bg_color);
+  if (tp.text_color) root.setProperty("--text", tp.text_color);
+  if (tp.hint_color) root.setProperty("--muted", tp.hint_color);
+  if (tp.button_color) {
+    root.setProperty("--accent", tp.button_color);
+    root.setProperty("--accent-border", tp.button_color);
+  }
+  if (tp.button_text_color) root.setProperty("--accent-text", tp.button_text_color);
+  return isLight;
+}
+
+try {
+  if (tgApp) {
+    tgApp.ready();
+    tgApp.expand();
+    tgApp.onEvent("themeChanged", () => {
+      const light = applyTheme();
+      if (window.__updateTileTheme__) window.__updateTileTheme__(light);
+    });
+  }
+} catch (err) {}
+
+const isInitialLight = applyTheme();
+
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (tgApp && tgApp.initData) {
+    headers["X-Telegram-Init-Data"] = tgApp.initData;
+  }
+  const urlToken = new URLSearchParams(window.location.search).get("token");
+  if (urlToken) {
+    headers["X-Map-Token"] = urlToken;
+  }
+  return headers;
+}
+
+if (typeof L === "undefined") {
+  statsEl.textContent = "Не удалось загрузить библиотеку карты";
+} else {
+  const initCenter = (INITIAL_DATA && INITIAL_DATA.center) || { lat: 46.4825, lon: 30.7233 };
+  const map = L.map("map", { zoomControl: false }).setView([initCenter.lat, initCenter.lon], 12);
+
+  let tileLayer = null;
+  function createTileLayer(lightTheme) {
+    const directUrl = lightTheme
+      ? "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
+      : "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+    const layer = L.tileLayer(directUrl, {
+      maxZoom: 19,
+      subdomains: "abcd",
+      attribution: "&copy; OpenStreetMap &copy; CARTO"
+    });
+    let switchedFallback = false;
+    layer.on("tileerror", () => {
+      if (switchedFallback) return;
+      switchedFallback = true;
+      if (map.hasLayer(layer)) map.removeLayer(layer);
+      tileLayer = L.tileLayer("/tiles/{z}/{x}/{y}.png", {
+        maxZoom: 18,
+        attribution: "&copy; OpenStreetMap"
+      }).addTo(map);
+    });
+    return layer;
+  }
+
+  tileLayer = createTileLayer(isInitialLight).addTo(map);
+  window.__updateTileTheme__ = (lightTheme) => {
+    if (tileLayer && map.hasLayer(tileLayer)) map.removeLayer(tileLayer);
+    tileLayer = createTileLayer(lightTheme).addTo(map);
+  };
+  window.__MAP_READY__ = true;
+
+  const eventsLayer = L.layerGroup().addTo(map);
+  const routeLayer = L.layerGroup().addTo(map);
+  const userLayer = L.layerGroup().addTo(map);
+  const destPreviewLayer = L.layerGroup().addTo(map);
+  let currentFilter = "all";
+  let lastData = INITIAL_DATA;
+  let initialFitted = false;
+
+  let pickMode = null;
+  let originCoord = null;
+  let destCoord = null;
+  let userLocation = null;
+  let selectedDest = null;
+  let awaitingOriginPick = false;
+  let selectedRadius = (INITIAL_DATA && INITIAL_DATA.radius_m) || 350;
+
+  function kindLabel(kind) {
+    if (kind === "checkpoint") return "Блокпост";
+    if (kind === "patrol") return "Патруль (ТЦК)";
+    return "Микроавтобус (ТЦК)";
+  }
+
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  function formatUpdatedTime(tsSec) {
+    if (!tsSec) return "только что";
+    return new Date(tsSec * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function updateToolbarMeta(all) {
+    const tckCount = all.filter((e) => e.kind !== "checkpoint").length;
+    const bpCount = all.filter((e) => e.kind === "checkpoint").length;
+    document.getElementById("filterAll").textContent = "Все (" + all.length + ")";
+    document.getElementById("filterTck").textContent = "ТЦК (" + tckCount + ")";
+    document.getElementById("filterBp").textContent = "БП (" + bpCount + ")";
+    const groupsCount = (lastData && lastData.groups_count) ? lastData.groups_count : 0;
+    const lastMsgAge = (lastData && lastData.last_message_age) ? (" • чат: " + lastData.last_message_age) : "";
+    statsEl.textContent = "Обновлено в " + formatUpdatedTime(lastData && lastData.updated_at) + lastMsgAge;
+    emptySub.textContent = groupsCount
+      ? "Прослушиваются чаты (" + groupsCount + ")" + (lastData.last_message_age ? ", последнее сообщение " + lastData.last_message_age : "")
+      : "Мониторинг работает в штатном режиме";
+  }
+
+  function clusterEvents(items) {
+    const groups = [];
+    items.forEach((ev) => {
+      const target = groups.find((g) => {
+        const dLat = (g.lat - ev.lat) * 111000;
+        const dLon = (g.lon - ev.lon) * 76000;
+        return Math.hypot(dLat, dLon) < 75;
+      });
+      if (target) {
+        target.items.push(ev);
+      } else {
+        groups.push({ lat: ev.lat, lon: ev.lon, items: [ev] });
+      }
+    });
+    return groups;
+  }
+
+  function renderMarkers() {
+    if (!lastData) return;
+    eventsLayer.clearLayers();
+    const radius = lastData.radius_m || 350;
+    const center = lastData.center || { lat: 46.4825, lon: 30.7233 };
+    const all = lastData.events || [];
+    updateToolbarMeta(all);
+
+    const filtered = all.filter((ev) => {
+      if (currentFilter === "checkpoint") return ev.kind === "checkpoint";
+      if (currentFilter === "tck") return ev.kind !== "checkpoint";
+      return true;
+    });
+
+    emptyCard.classList.toggle("visible", filtered.length === 0);
+
+    const cityPoints = [];
+    const allPoints = [];
+
+    const clusters = clusterEvents(filtered);
+    clusters.forEach((group) => {
+      const primary = group.items[0];
+      const hasBp = group.items.some((i) => i.kind === "checkpoint");
+      const isPatrol = primary.kind === "patrol";
+      const color = (hasBp && primary.kind === "checkpoint") ? "#7e22ce" : (isPatrol ? "#ea580c" : "#dc2626");
+      const mins = Number(primary.minutes_ago || 0);
+      const isFresh = mins <= 15;
+      const isAged = mins > 40;
+
+      L.circle([group.lat, group.lon], {
+        radius: radius,
+        color: color,
+        weight: isFresh ? 2 : 1.5,
+        opacity: isAged ? 0.35 : 0.68,
+        fillColor: color,
+        fillOpacity: isAged ? 0.08 : (isFresh ? 0.2 : 0.14)
+      }).addTo(eventsLayer);
+
+      const ageCls = isFresh ? " marker-fresh" : (isAged ? " marker-aged" : "");
+      const countBadge = group.items.length > 1
+        ? "<span class='marker-count'>" + group.items.length + "</span>"
+        : (primary.confirmations > 1 ? "<span class='marker-count'>×" + primary.confirmations + "</span>" : "");
+      let html = "";
+      if (primary.kind === "checkpoint") {
+        html = "<div class='marker-badge marker-bp" + ageCls + "'><span class='glyph'>Б</span></div>" + countBadge;
+      } else if (isPatrol) {
+        html = "<div class='marker-badge marker-patrol" + ageCls + "'>П" + countBadge + "</div>";
+      } else {
+        html = "<div class='marker-badge marker-tck" + ageCls + "'>Т" + countBadge + "</div>";
+      }
+      const icon = L.divIcon({ className: "", html: html, iconSize: [28, 28], iconAnchor: [14, 14] });
+
+      const popupLines = group.items.map((ev) => {
+        const conf = ev.confirmations > 1 ? " · подтв. " + ev.confirmations : "";
+        return "<b>" + escapeHtml(kindLabel(ev.kind)) + "</b><br>"
+          + escapeHtml(ev.place)
+          + "<br><span style='color:#475569'>" + escapeHtml(ev.age_text) + escapeHtml(conf) + "</span>";
+      });
+      L.marker([group.lat, group.lon], { icon: icon }).bindPopup(popupLines.join("<hr style='margin:6px 0;border:0;border-top:1px solid #e2e8f0'>")).addTo(eventsLayer);
+
+      const pt = [group.lat, group.lon];
+      allPoints.push(pt);
+      const dLat = (group.lat - center.lat) * 111.0;
+      const dLon = (group.lon - center.lon) * 76.0;
+      if (Math.hypot(dLat, dLon) <= 14) cityPoints.push(pt);
+    });
+
+    if (!initialFitted && allPoints.length > 0) {
+      const target = cityPoints.length >= 2 ? cityPoints : allPoints;
+      map.fitBounds(L.latLngBounds(target).pad(0.12), { maxZoom: 14 });
+      initialFitted = true;
+    }
+  }
+
+  async function loadEvents() {
+    refreshBtn.classList.add("spinning");
+    try {
+      const resp = await fetch("/api/events", {
+        cache: "no-store",
+        headers: authHeaders()
+      });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      lastData = await resp.json();
+      errorBanner.classList.remove("visible");
+      renderMarkers();
+    } catch (err) {
+      if (!lastData) {
+        statsEl.textContent = "Ошибка загрузки отметок";
+      } else {
+        errorText.textContent = "Нет связи с сервером — показаны старые метки";
+        errorBanner.classList.add("visible");
+      }
+    } finally {
+      refreshBtn.classList.remove("spinning");
+    }
+  }
+
+  function renderEndpointsOnly() {
+    routeLayer.clearLayers();
+    if (originCoord) {
+      L.marker([originCoord[0], originCoord[1]], {
+        icon: L.divIcon({ className: "", html: "<div class='endpoint-badge endpoint-a'>А</div>", iconSize: [28, 28], iconAnchor: [14, 14] })
+      }).addTo(routeLayer);
+    }
+    if (destCoord) {
+      L.marker([destCoord[0], destCoord[1]], {
+        icon: L.divIcon({ className: "", html: "<div class='endpoint-badge endpoint-b'>Б</div>", iconSize: [28, 28], iconAnchor: [14, 14] })
+      }).addTo(routeLayer);
+    }
+  }
+
+  function showDestinationSheet(lat, lon) {
+    selectedDest = { lat: lat, lon: lon };
+    awaitingOriginPick = false;
+    destPreviewLayer.clearLayers();
+    L.marker([lat, lon], {
+      icon: L.divIcon({ className: "", html: "<div class='endpoint-badge endpoint-b'>Б</div>", iconSize: [28, 28], iconAnchor: [14, 14] })
+    }).addTo(destPreviewLayer);
+    routeSheetTitle.textContent = "Куда: " + lat.toFixed(4) + ", " + lon.toFixed(4);
+    routeSheetSub.textContent = userLocation ? "Старт от вашей геопозиции на карте" : "Старт от сохранённой геопозиции в боте";
+    routeGoChatBtn.disabled = false;
+    routeGoChatBtn.textContent = "📤 В чат бота";
+    routeSheet.classList.add("visible");
+    mapControls.style.display = "none";
+    legendWrap.style.display = "none";
+  }
+
+  function hideDestinationSheet() {
+    selectedDest = null;
+    awaitingOriginPick = false;
+    destPreviewLayer.clearLayers();
+    routeSheet.classList.remove("visible");
+    mapControls.style.display = "flex";
+    legendWrap.style.display = "flex";
+  }
+
+  function locateUser(onLocated) {
+    if (!navigator.geolocation) {
+      showToast("Геолокация не поддерживается устройством");
+      return;
+    }
+    const btn = document.getElementById("locateBtn");
+    btn.classList.add("locating");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        btn.classList.remove("locating");
+        userLocation = [pos.coords.latitude, pos.coords.longitude];
+        originCoord = userLocation;
+        document.getElementById("originInput").value = userLocation[0].toFixed(5) + ", " + userLocation[1].toFixed(5);
+        userLayer.clearLayers();
+        if (pos.coords.accuracy && pos.coords.accuracy < 2000) {
+          L.circle(userLocation, {
+            radius: pos.coords.accuracy,
+            color: "#2563eb",
+            weight: 1,
+            fillColor: "#3b82f6",
+            fillOpacity: 0.12
+          }).addTo(userLayer);
+        }
+        L.marker(userLocation, {
+          icon: L.divIcon({ className: "", html: "<div class='user-dot'></div>", iconSize: [18, 18], iconAnchor: [9, 9] })
+        }).bindPopup("Вы здесь").addTo(userLayer);
+        map.setView(userLocation, Math.max(map.getZoom(), 14));
+        if (selectedDest) {
+          routeSheetSub.textContent = "Старт от вашей геопозиции на карте";
+        }
+        if (onLocated) onLocated();
+      },
+      () => {
+        btn.classList.remove("locating");
+        showToast("Не удалось определить геопозицию. Разрешите доступ в настройках.");
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+    );
+  }
+
+  async function submitRouteToChat() {
+    if (!selectedDest) return;
+    const initData = tgApp && tgApp.initData ? tgApp.initData : "";
+    if (!initData && !new URLSearchParams(window.location.search).get("token")) {
+      showToast("Откройте карту внутри Telegram-бота или выберите «На карте»");
+      return;
+    }
+    routeGoChatBtn.disabled = true;
+    routeGoChatBtn.textContent = "⏳ Отправляю...";
+    try {
+      const resp = await fetch("/api/route", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          dest_lat: selectedDest.lat,
+          dest_lon: selectedDest.lon,
+          origin_lat: userLocation ? userLocation[0] : null,
+          origin_lon: userLocation ? userLocation[1] : null,
+          init_data: initData
+        })
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        routeGoChatBtn.textContent = "✅ Отправлено";
+        showToast("Маршрут отправлен в чат");
+        setTimeout(() => {
+          if (tgApp && tgApp.close) tgApp.close();
+        }, 650);
+        return;
+      }
+      if (data && data.need_origin) {
+        routeGoChatBtn.disabled = false;
+        awaitingOriginPick = true;
+        routeGoChatBtn.textContent = "📍 Где я и в чат";
+        showToast("Сначала определите геопозицию на карте или в боте");
+        return;
+      }
+      throw new Error((data && data.error) || ("HTTP " + resp.status));
+    } catch (err) {
+      routeGoChatBtn.disabled = false;
+      routeGoChatBtn.textContent = "📤 В чат бота";
+      showToast("Ошибка: " + (err.message || "не удалось построить"));
+    }
+  }
+
+  async function buildInteractiveRoute() {
+    const summaryEl = document.getElementById("routeSummary");
+    const originText = document.getElementById("originInput").value.trim();
+    const destText = document.getElementById("destInput").value.trim();
+
+    if (!originCoord && !originText) {
+      summaryEl.textContent = "Укажите точку «Откуда» адресом или на карте.";
+      summaryEl.classList.add("visible");
+      return;
+    }
+    if (!destCoord && !destText) {
+      summaryEl.textContent = "Укажите точку «Куда» адресом или на карте.";
+      summaryEl.classList.add("visible");
+      return;
+    }
+
+    summaryEl.textContent = "⏳ Строю оптимальный объезд...";
+    summaryEl.classList.add("visible");
+
+    try {
+      const resp = await fetch("/api/route", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          origin: originCoord ? { lat: originCoord[0], lon: originCoord[1] } : originText,
+          destination: destCoord ? { lat: destCoord[0], lon: destCoord[1] } : destText,
+          radius_m: selectedRadius
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        summaryEl.textContent = data.error || ("Ошибка: HTTP " + resp.status);
+        return;
+      }
+
+      originCoord = [data.origin.lat, data.origin.lon];
+      destCoord = [data.destination.lat, data.destination.lon];
+      renderEndpointsOnly();
+
+      if (data.detoured && Array.isArray(data.baseline_coords) && data.baseline_coords.length >= 2) {
+        const baseLatLngs = data.baseline_coords.map((c) => [c[1], c[0]]);
+        L.polyline(baseLatLngs, { color: "#ef4444", weight: 3, opacity: 0.75, dashArray: "8 6" }).addTo(routeLayer);
+      }
+
+      const mainLatLngs = (data.route_coords || []).map((c) => [c[1], c[0]]);
+      const routeColor = data.still_count === 0 ? "#16a34a" : "#d97706";
+      if (mainLatLngs.length >= 2) {
+        const poly = L.polyline(mainLatLngs, { color: routeColor, weight: 6, opacity: 0.9 }).addTo(routeLayer);
+        map.fitBounds(poly.getBounds().pad(0.14));
+      }
+
+      const km = (data.distance_m / 1000).toFixed(1);
+      const mins = Math.round(data.duration_s / 60);
+      let statusLine = "🛡 Безопасный проезд: " + km + " км · ~" + mins + " мин";
+      if (data.detoured && data.still_count === 0) {
+        statusLine = "🛡 Объезд построен: " + km + " км · ~" + mins + " мин (обойдено отметок: " + data.hits_count + ")";
+      } else if (data.still_count > 0) {
+        statusLine = "⚠️ Рядом остаются отметки (" + data.still_count + "): " + km + " км · ~" + mins + " мин";
+      }
+
+      summaryEl.innerHTML = escapeHtml(statusLine)
+        + "<div class='route-links'>"
+        + "<a href='" + escapeHtml(data.google_url) + "' target='_blank' rel='noopener'>📍 Google Maps</a>"
+        + "<a href='" + escapeHtml(data.waze_url) + "' target='_blank' rel='noopener'>🚗 Waze</a>"
+        + "</div>";
+    } catch (err) {
+      summaryEl.textContent = "Ошибка сети при расчёте маршрута.";
+    }
+  }
+
+  routeGoChatBtn.addEventListener("click", () => {
+    if (awaitingOriginPick) {
+      awaitingOriginPick = false;
+      locateUser(() => submitRouteToChat());
+      return;
+    }
+    submitRouteToChat();
+  });
+
+  routeGoMapBtn.addEventListener("click", () => {
+    if (!selectedDest) return;
+    destCoord = [selectedDest.lat, selectedDest.lon];
+    document.getElementById("destInput").value = destCoord[0].toFixed(5) + ", " + destCoord[1].toFixed(5);
+    hideDestinationSheet();
+    const drawer = document.getElementById("routeDrawer");
+    drawer.classList.add("open");
+    document.getElementById("toggleRouteBtn").classList.add("active");
+    renderEndpointsOnly();
+    setTimeout(() => map.invalidateSize(), 60);
+    if (originCoord || document.getElementById("originInput").value.trim()) {
+      buildInteractiveRoute();
+    } else {
+      locateUser(() => buildInteractiveRoute());
+    }
+  });
+
+  document.getElementById("routeSheetClose").addEventListener("click", hideDestinationSheet);
+
+  document.querySelectorAll(".btn[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".btn[data-filter]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentFilter = btn.dataset.filter;
+      renderMarkers();
+    });
+  });
+
+  document.querySelectorAll(".r-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".r-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      selectedRadius = Number(btn.dataset.radius) || 350;
+    });
+  });
+
+  document.getElementById("toggleRouteBtn").addEventListener("click", () => {
+    const drawer = document.getElementById("routeDrawer");
+    drawer.classList.toggle("open");
+    document.getElementById("toggleRouteBtn").classList.toggle("active", drawer.classList.contains("open"));
+    setTimeout(() => map.invalidateSize(), 60);
+  });
+
+  document.getElementById("pickOriginBtn").addEventListener("click", () => {
+    pickMode = pickMode === "origin" ? null : "origin";
+    document.getElementById("pickOriginBtn").classList.toggle("active", pickMode === "origin");
+    document.getElementById("pickDestBtn").classList.remove("active");
+  });
+
+  document.getElementById("pickDestBtn").addEventListener("click", () => {
+    pickMode = pickMode === "dest" ? null : "dest";
+    document.getElementById("pickDestBtn").classList.toggle("active", pickMode === "dest");
+    document.getElementById("pickOriginBtn").classList.remove("active");
+  });
+
+  document.getElementById("geoBtn").addEventListener("click", () => locateUser());
+  document.getElementById("locateBtn").addEventListener("click", () => locateUser());
+  document.getElementById("zoomInBtn").addEventListener("click", () => map.zoomIn());
+  document.getElementById("zoomOutBtn").addEventListener("click", () => map.zoomOut());
+  legendToggle.addEventListener("click", () => legendBox.classList.toggle("open"));
+
+  document.getElementById("originInput").addEventListener("input", () => { originCoord = null; });
+  document.getElementById("destInput").addEventListener("input", () => { destCoord = null; });
+  document.getElementById("buildRouteBtn").addEventListener("click", buildInteractiveRoute);
+  document.getElementById("clearRouteBtn").addEventListener("click", () => {
+    originCoord = null;
+    destCoord = null;
+    pickMode = null;
+    document.getElementById("originInput").value = "";
+    document.getElementById("destInput").value = "";
+    document.getElementById("pickOriginBtn").classList.remove("active");
+    document.getElementById("pickDestBtn").classList.remove("active");
+    document.getElementById("routeSummary").classList.remove("visible");
+    routeLayer.clearLayers();
+  });
+
+  map.on("click", (ev) => {
+    if (pickMode) {
+      const coord = [ev.latlng.lat, ev.latlng.lng];
+      const label = coord[0].toFixed(5) + ", " + coord[1].toFixed(5);
+      if (pickMode === "origin") {
+        originCoord = coord;
+        document.getElementById("originInput").value = label;
+        document.getElementById("pickOriginBtn").classList.remove("active");
+      } else {
+        destCoord = coord;
+        document.getElementById("destInput").value = label;
+        document.getElementById("pickDestBtn").classList.remove("active");
+      }
+      pickMode = null;
+      renderEndpointsOnly();
+      return;
+    }
+    showDestinationSheet(ev.latlng.lat, ev.latlng.lng);
+  });
+
+  document.getElementById("retryBtn").addEventListener("click", loadEvents);
+  refreshBtn.addEventListener("click", loadEvents);
+  window.addEventListener("resize", () => map.invalidateSize());
+  setTimeout(() => map.invalidateSize(), 150);
+  if (lastData) {
+    renderMarkers();
+  } else {
+    loadEvents();
+  }
+  setInterval(() => {
+    if (document.visibilityState === "visible") loadEvents();
+  }, 45000);
+}
+</script>
+</body>
+</html>

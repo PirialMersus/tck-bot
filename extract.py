@@ -1,6 +1,7 @@
-"""Разбор сообщений чата в структуру через Claude API."""
+import asyncio
 import json
 import logging
+import re
 
 import httpx
 
@@ -13,19 +14,123 @@ STATUSES = {"active", "cleared"}
 
 SYSTEM = """Тебе дают одно сообщение из городского чата (город: __CITY__).
 Найди в нём указания на места, где замечены мобильные группы оповещения ТЦК, их микроавтобусы
-(«бусик», «бус», «газель» и т.п.), патрули или блокпосты.
+(«бусик», «бус», «газель», «оливки», «тучи», «зелёные» и т.п.), патрули или блокпосты.
 
 Верни СТРОГО JSON без пояснений и без markdown:
-{"events":[{"place":"место как в сообщении","place_normalized":"улица или ориентир, город (по возможности на украинском)","kind":"van|patrol|checkpoint","status":"active|cleared","minutes_ago":0}]}
+{"events":[{"place":"место как в сообщении","place_normalized":"актуальная улица или ориентир на украинском, __CITY__","kind":"van|patrol|checkpoint","status":"active|cleared","minutes_ago":0}]}
 
 Правила:
-- status = "cleared", если пишут, что уехали, чисто, никого нет.
+- Если написано старое/советское или русское название улицы (например, Екатерининская -> Європейська, Пушкинская -> Італійська, Жуковского -> Святослава Караванського, Бунина -> Політехнічна, пр-т Гагарина -> пр-т Лесі Українки, Добровольского -> пр-т Володимира Великого, Днепропетровская дорога -> Семена Палія), в place_normalized укажи актуальное современное название на украинском.
+- status = "cleared", если пишут, что уехали, чисто, никого нет, снялись.
 - minutes_ago: если сказано, сколько минут или часов назад, переведи в минуты; иначе 0.
 - Вопросы («где сейчас?»), обсуждения, шутки, реклама, сообщения без конкретного места не включай.
 - Если мест несколько, верни несколько событий. Если ничего нет: {"events":[]}.
 - Город по умолчанию __CITY__."""
 
-_client = None
+BATCH_SYSTEM = """Тебе дают пронумерованный список сообщений из городского чата (город: __CITY__).
+Для каждого сообщения с индексом id найди указания на места, где замечены мобильные группы ТЦК, микроавтобусы, патрули или блокпосты, либо сообщения об их уезде (status = "cleared").
+Если в сообщении нет конкретного места (вопрос, флуд, шутка), не включай его в массив results или верни пустой events.
+В place_normalized указывай современное актуальное название улицы/ориентира на украинском языке.
+Верни СТРОГО JSON формата:
+{"results":[{"id":0,"events":[{"place":"...","place_normalized":"...","kind":"van|patrol|checkpoint","status":"active|cleared","minutes_ago":0}]}]}"""
+
+EVENT_ITEM_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "place": {"type": "STRING"},
+        "place_normalized": {"type": "STRING"},
+        "kind": {"type": "STRING", "enum": ["van", "patrol", "checkpoint"]},
+        "status": {"type": "STRING", "enum": ["active", "cleared"]},
+        "minutes_ago": {"type": "INTEGER"},
+    },
+    "required": ["place", "place_normalized", "kind", "status", "minutes_ago"],
+}
+
+EXTRACT_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "events": {"type": "ARRAY", "items": EVENT_ITEM_SCHEMA},
+    },
+    "required": ["events"],
+}
+
+BATCH_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "results": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": {"type": "INTEGER"},
+                    "events": {"type": "ARRAY", "items": EVENT_ITEM_SCHEMA},
+                },
+                "required": ["id", "events"],
+            },
+        }
+    },
+    "required": ["results"],
+}
+
+ROUTE_POINTS_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "origin": {"type": "STRING"},
+        "destination": {"type": "STRING"},
+    },
+    "required": ["origin", "destination"],
+}
+
+SMALLTALK_MESSAGES = {
+    "ок",
+    "окей",
+    "спс",
+    "спасибо",
+    "дякую",
+    "понял",
+    "принял",
+    "добре",
+    "ладно",
+    "привет",
+    "привіт",
+    "доброе утро",
+    "добрый день",
+    "добрый вечер",
+    "да",
+    "нет",
+    "ні",
+    "так",
+    "хз",
+    "не знаю",
+    "лол",
+    "ага",
+    "угу",
+    "плюс",
+}
+
+QUESTION_RE = re.compile(
+    r"(?:\bгде\b|\bде\b|\bкто\s+знает|\bхто\s+знає|\bподскажите|\bпідкажіть|\bесть\s+кто|\bє\s+хто|\bкак\s+там|\bяк\s+там|\bшо\s+там|\bчто\s+там|\bчисто\s+ли)",
+    flags=re.IGNORECASE,
+)
+
+FACT_SIGNAL_RE = re.compile(
+    r"(?:\bстоят\b|\bстоит\b|\bстоїть\b|\bстоять\b|\bездит\b|\bїздить\b|\bедет\b|\bїде\b|\bуехали\b|\bпоехали\b|\bснялись\b|\bзнялись\b|\bчисто\b|\bпусто\b|\bбус|\bпатрул|\bблокпост|\bбп\b|\bолив|\bтуч|\bтцк\b|\bпринимают\b|\bостанавливают\b|\bзабрали\b|\bкрест\b|\bперекресток\b|\bперехрестя\b|\bугол\b|\bріг\b|\bвозле\b|\bбіля\b|\bнапротив\b|\bнавпроти\b)",
+    flags=re.IGNORECASE,
+)
+
+CLEARED_REPLY_RE = re.compile(
+    r"\b(?:чисто|уехали|уехал|поехали|поехал|пусто|никого|снялись|знялись|разъехались|роз'?їхались|поїхали|поїхав|вільно|свободно|ушли|проехали|нету|нет\s+никого|нема|немає)\b",
+    flags=re.IGNORECASE,
+)
+
+CONFIRM_REPLY_RE = re.compile(
+    r"(?:^\s*\++\s*$|\b(?:актуально|подтверждаю|підтверджую|еще\s+стоят|ще\s+стоять|на\s+месте|на\s+місці|стоят|стоять|подтвердили|так|да|правда|все\s+еще|досі\s+там)\b)",
+    flags=re.IGNORECASE,
+)
+
+NEGATION_RE = re.compile(r"\b(?:не\s+чисто|не\s+уехали|не\s+снялись|не\s+пусто|ніби|вроде)\b", flags=re.IGNORECASE)
+
+_client: httpx.AsyncClient | None = None
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -33,6 +138,47 @@ def _get_client() -> httpx.AsyncClient:
     if _client is None:
         _client = httpx.AsyncClient(timeout=20.0)
     return _client
+
+
+async def close_client():
+    global _client
+    if _client is not None:
+        client = _client
+        _client = None
+        await client.aclose()
+
+
+def should_analyze_message(text: str) -> bool:
+    clean_text = " ".join((text or "").split())
+    if len(clean_text) < 4:
+        return False
+    low = clean_text.lower().strip(".,!?:;()[]{}\"'` ")
+    if low in SMALLTALK_MESSAGES:
+        return False
+    without_urls = re.sub(r"https?://\S+|t\.me/\S+|@\w+", "", clean_text).strip()
+    if len(without_urls) < 4:
+        return False
+    if clean_text.endswith("?") and len(clean_text) < 120:
+        clauses = [c.strip() for c in re.split(r"[.!?\n]+", clean_text[:-1]) if c.strip()]
+        has_assertion = len(clauses) > 1 and any(FACT_SIGNAL_RE.search(c) and not QUESTION_RE.search(c) for c in clauses)
+        if not has_assertion:
+            return False
+    if QUESTION_RE.search(clean_text) and len(clean_text) < 120 and not FACT_SIGNAL_RE.search(clean_text):
+        return False
+    return True
+
+
+def classify_reply_action(text: str) -> str | None:
+    clean_text = " ".join((text or "").split())
+    if not clean_text or len(clean_text) > 90:
+        return None
+    if "?" in clean_text or NEGATION_RE.search(clean_text):
+        return None
+    if CLEARED_REPLY_RE.search(clean_text):
+        return "cleared"
+    if CONFIRM_REPLY_RE.search(clean_text):
+        return "confirm"
+    return None
 
 
 def _loads(raw: str) -> dict:
@@ -61,76 +207,150 @@ def clean(data: dict) -> list[dict]:
         if not (place or norm):
             continue
         out.append(
-            {"place": place or norm, "place_normalized": norm or place, "kind": kind, "status": status, "minutes_ago": ago}
+            {
+                "place": place or norm,
+                "place_normalized": norm or place,
+                "kind": kind,
+                "status": status,
+                "minutes_ago": ago,
+            }
         )
     return out
 
 
-async def extract(text: str) -> list[dict]:
+async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> str | None:
+    client = http if http is not None else _get_client()
+    models = [config.GEMINI_MODEL]
+    if config.GEMINI_FALLBACK_MODEL and config.GEMINI_FALLBACK_MODEL != config.GEMINI_MODEL:
+        models.append(config.GEMINI_FALLBACK_MODEL)
+
+    headers = {"x-goog-api-key": config.GEMINI_API_KEY} if config.GEMINI_API_KEY else {}
+    last_exc: Exception | None = None
+
+    for model_name in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for attempt in range(3):
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+                status = getattr(resp, "status_code", 200)
+                if status in {429, 500, 502, 503, 504}:
+                    if attempt < 2:
+                        await asyncio.sleep(0.8 * (2**attempt))
+                        continue
+                    break
+                resp.raise_for_status()
+                data = resp.json()
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                return "".join(p.get("text", "") for p in parts)
+            except Exception as exc:
+                last_exc = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in {429, 500, 502, 503, 504} and attempt < 2:
+                    await asyncio.sleep(0.8 * (2**attempt))
+                    continue
+                if status in {429, 503}:
+                    break
+                raise
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+async def extract(text: str, http: httpx.AsyncClient | None = None) -> list[dict]:
+    if not should_analyze_message(text):
+        return []
     system = SYSTEM.replace("__CITY__", config.CITY_NAME)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": text[:700]}]}],
+        "contents": [{"role": "user", "parts": [{"text": text[:2500]}]}],
         "generationConfig": {
-            "maxOutputTokens": 400,
+            "maxOutputTokens": 600,
             "responseMimeType": "application/json",
+            "responseSchema": EXTRACT_RESPONSE_SCHEMA,
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     try:
-        resp = await _get_client().post(url, params={"key": config.GEMINI_API_KEY}, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        raw = "".join(p.get("text", "") for p in parts)
+        raw = await _post_gemini(payload, http=http)
+        if not raw:
+            return []
     except Exception as exc:
         log.warning("extract failed: %s", type(exc).__name__)
         return []
     return clean(_loads(raw))
 
 
-async def normalize_place(place: str) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent"
+async def extract_batch(items: list[tuple[int, str]], http: httpx.AsyncClient | None = None) -> dict[int, list[dict]]:
+    if not items:
+        return {}
+    system = BATCH_SYSTEM.replace("__CITY__", config.CITY_NAME)
+    formatted_lines = [f"[{idx}] {text[:1200]}" for idx, text in items]
+    payload = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": "\n---\n".join(formatted_lines)}]}],
+        "generationConfig": {
+            "maxOutputTokens": 1800,
+            "responseMimeType": "application/json",
+            "responseSchema": BATCH_RESPONSE_SCHEMA,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    try:
+        raw = await _post_gemini(payload, http=http)
+        if not raw:
+            return {}
+        parsed = _loads(raw)
+        out: dict[int, list[dict]] = {}
+        for entry in parsed.get("results") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                entry_id = int(entry.get("id"))
+            except (TypeError, ValueError):
+                continue
+            out[entry_id] = clean({"events": entry.get("events") or []})
+        return out
+    except Exception as exc:
+        log.warning("extract_batch failed: %s", type(exc).__name__)
+        return {}
+
+
+async def normalize_place(place: str, http: httpx.AsyncClient | None = None) -> str:
     prompt = (
-        f"Преобразуй разговорное название места в городе {config.CITY_NAME} в точный адрес или название "
-        f"улицы/площади на украинском языке для геокодера. Верни только короткую строку без кавычек и пояснений: {place}"
+        f"Преобразуй разговорное или устаревшее название места в городе {config.CITY_NAME} в точный современный адрес "
+        f"или название улицы/площади на украинском языке для геокодера. Верни только короткую строку без кавычек и пояснений: {place}"
     )
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": 256, "thinkingConfig": {"thinkingBudget": 0}},
     }
     try:
-        resp = await _get_client().post(url, params={"key": config.GEMINI_API_KEY}, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        return "".join(p.get("text", "") for p in parts).strip()
+        raw = await _post_gemini(payload, http=http)
+        return (raw or "").strip()
     except Exception as exc:
         log.warning("normalize_place failed: %s", type(exc).__name__)
         return ""
 
 
-async def extract_route_points(text: str) -> tuple[str, str] | None:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent"
+async def extract_route_points(text: str, http: httpx.AsyncClient | None = None) -> tuple[str, str] | None:
     prompt = (
         f"Извлеки из запроса пользователя по городу {config.CITY_NAME} точку отправления (origin) и точку назначения (destination). "
         'Верни СТРОГО JSON без markdown: {"origin":"...","destination":"..."}. '
         "Если в тексте указана только одна точка назначения или это не маршрут, верни пустые строки."
     )
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:300]}"}]}],
+        "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:400]}"}]}],
         "generationConfig": {
             "maxOutputTokens": 256,
             "responseMimeType": "application/json",
+            "responseSchema": ROUTE_POINTS_SCHEMA,
             "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     try:
-        resp = await _get_client().post(url, params={"key": config.GEMINI_API_KEY}, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        raw = "".join(p.get("text", "") for p in parts)
+        raw = await _post_gemini(payload, http=http)
+        if not raw:
+            return None
         parsed = _loads(raw)
         origin = str(parsed.get("origin") or "").strip()
         dest = str(parsed.get("destination") or "").strip()
