@@ -95,7 +95,10 @@ BASE_KEYBOARD_ROWS = [
     # Обычная текстовая кнопка + обработчик с инструкцией работают везде,
     # а саму геопозицию клиент пришлёт через меню вложений.
     [KeyboardButton(text=BTN_LOCATION), KeyboardButton(text=BTN_EVENTS)],
-    [KeyboardButton(text=BTN_REPEAT), KeyboardButton(text=BTN_HELP)],
+    # BTN_REPEAT («Повторить») с нижней клавиатуры убрали: она дублировала
+    # инлайн-кнопку «Перестроить маршрут» на карточке маршрута и команду
+    # /repeat. Сама кнопка и обработчик остались для старых клавиатур.
+    [KeyboardButton(text=BTN_HELP)],
 ]
 
 
@@ -1215,35 +1218,12 @@ async def _send_events_overview(
     if status_line:
         summary += f"\n{status_line}"
 
-    # Карту рендерим заранее, но отправляем после списка: сначала текст со
-    # списком отметок, затем скриншот карты уже с кнопками действий.
-    map_jpg = None
-    if http is not None:
-        await _safe_chat_action(message, "upload_photo", user_origins, known_users, storage=storage, target_user=user)
-        map_jpg = await render_events_map(
-            http,
-            items,
-            config.AVOID_RADIUS_M,
-            city_center=(config.CITY_LAT, config.CITY_LON),
-        )
-        if not map_jpg:
-            await report_user_error_to_admin(message.bot, user, "Отрисовка карты отметок", "render_events_map вернул None")
-
     full_text = f"{summary}\n\n{list_text}" if status_line else list_text
-    if map_jpg:
+
+    if http is None:
         await _safe_answer(
             message,
             full_text[:4000],
-            user_origins,
-            known_users,
-            storage=storage,
-            target_user=user,
-            reply_markup=kb,
-        )
-        await _safe_answer_photo(
-            message,
-            BufferedInputFile(map_jpg, filename="events.jpg"),
-            summary[:1024],
             user_origins,
             known_users,
             storage=storage,
@@ -1252,9 +1232,45 @@ async def _send_events_overview(
         )
         return
 
+    # Список отдаём сразу (он уже готов), карту рендерим после него: пока
+    # идёт рендер, в чате стоит служебное «генерирую карту», которое
+    # удаляем, как только фото уйдёт. Раньше бот молча ждал рендер, и по
+    # ощущениям «Активные отметки» просто зависали.
     await _safe_answer(
         message,
         full_text[:4000],
+        user_origins,
+        known_users,
+        storage=storage,
+        target_user=user,
+        reply_markup=kb,
+    )
+    placeholder = await _safe_answer(
+        message,
+        "⏳ Генерирую карту отметок...",
+        user_origins,
+        known_users,
+        storage=storage,
+        target_user=user,
+    )
+    await _safe_chat_action(message, "upload_photo", user_origins, known_users, storage=storage, target_user=user)
+    map_jpg = await render_events_map(
+        http,
+        items,
+        config.AVOID_RADIUS_M,
+        city_center=(config.CITY_LAT, config.CITY_LON),
+    )
+    try:
+        await _safe_delete_status(placeholder)
+    except Exception:
+        pass
+    if not map_jpg:
+        await report_user_error_to_admin(message.bot, user, "Отрисовка карты отметок", "render_events_map вернул None")
+        return
+    await _safe_answer_photo(
+        message,
+        BufferedInputFile(map_jpg, filename="events.jpg"),
+        summary[:1024],
         user_origins,
         known_users,
         storage=storage,
