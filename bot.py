@@ -834,6 +834,7 @@ async def _execute_and_send_route(
             "used_saved_origin": used_saved_origin,
         }
 
+    await _flush_pending_group_messages(store)
     active_events = store.active()
     try:
         res = await build_route(http, origin, dest, active_events, radius_m=radius_m)
@@ -1143,6 +1144,19 @@ async def on_origin_clear_callback(callback: CallbackQuery, user_origins: dict):
             pass
 
 
+async def _flush_pending_group_messages(store):
+    # main.py вешает форс-флаш буфера живых сообщений на store.flush_pending:
+    # перед показом отметок/маршрута доразбираем накопленное, чтобы не
+    # отвечать устаревшим состоянием. Без хука (тесты) — no-op.
+    flush = getattr(store, "flush_pending", None)
+    if flush is None:
+        return
+    try:
+        await flush()
+    except Exception:
+        pass
+
+
 async def _send_events_overview(
     message: Message,
     user,
@@ -1156,6 +1170,7 @@ async def _send_events_overview(
     user_id = user.id if user else None
     kb = _keyboard_for_user(user_id)
     events_markup = _build_events_markup(user_id)
+    await _flush_pending_group_messages(store)
     items = store.active_overview() if hasattr(store, "active_overview") else store.active()
     status_line = _monitoring_status_line(store, runtime_stats)
 
@@ -1692,6 +1707,7 @@ async def on_status(
     warmup_state = "✅ завершён" if stats.get("warmup_done", False) else "⏳ выполняется"
     last_msg_ts = stats.get("last_group_msg_ts")
     last_msg_str = _ago(last_msg_ts) if last_msg_ts else "ещё не было"
+    await _flush_pending_group_messages(store)
     items = store.active()
     tck_cnt = sum(1 for e in items if e.kind != "checkpoint")
     bp_cnt = sum(1 for e in items if e.kind == "checkpoint")

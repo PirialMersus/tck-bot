@@ -701,6 +701,89 @@ def test_warmup_history_and_replies():
         main.geocode = orig_geocode
 
 
+def test_pending_batch_flush():
+    orig_extract_batch = main.extract_batch
+    orig_extract = main.extract
+    orig_geocode = main.geocode
+    batch_calls = []
+    single_calls = []
+
+    async def fake_batch(items, http=None):
+        batch_calls.append(list(items))
+        out = {}
+        for idx, text in items:
+            if "Сегедская" in text:
+                out[idx] = [{"place": "Сегедская", "place_normalized": "Сегедська, Одеса", "kind": "van", "status": "active", "minutes_ago": 0}]
+            elif "Привоза" in text:
+                out[idx] = [{"place": "Привоз", "place_normalized": "Привоз, Одеса", "kind": "van", "status": "active", "minutes_ago": 0}]
+        return out
+
+    async def fake_extract(text, http=None):
+        single_calls.append(text)
+        return []
+
+    async def fake_geocode(http, place, cache, storage=None):
+        if "Сегед" in place:
+            return (46.45, 30.74, "Сегедська")
+        if "Привоз" in place:
+            return (46.47, 30.72, "Привоз")
+        return None
+
+    def item(text, msg_id, ts, reply_to_msg_id=None, is_edit=False):
+        return {"text": text, "ts": ts, "chat_id": 555, "msg_id": msg_id, "reply_to_msg_id": reply_to_msg_id, "is_edit": is_edit}
+
+    try:
+        main.extract_batch = fake_batch
+        main.extract = fake_extract
+        main.geocode = fake_geocode
+        now = time.time()
+
+        # Логика окна: не due раньше 120 c, due по истечении; 15 штук — сразу.
+        buf = main.PendingGroupMessages(max_wait_seconds=120.0, batch_size=15)
+        buf.enqueue(item("Сегедская бусик", 1, now))
+        assert len(buf) == 1
+        queued_at = buf._items[0]["_queued_at"]
+        assert not buf.due(queued_at + 119)
+        assert buf.due(queued_at + 120)
+        for i in range(14):
+            buf.enqueue(item("Сегедская бусик", 2 + i, now))
+        assert buf.due(queued_at)
+        taken = buf.take()
+        assert len(taken) == 15 and len(buf) == 0
+
+        # Батч из двух сообщений (в т.ч. сленговое «оливки у Привоза») — один
+        # вызов extract_batch, ни одного одиночного extract.
+        store = Store(60, checkpoint_ttl_minutes=90)
+        sem = asyncio.Semaphore(2)
+        msg_events = OrderedDict()
+        items = [
+            item("Сегедская бусик стоит", 1, now),
+            item("Оливки на углу Привоза стоят", 2, now + 5),
+        ]
+        added = asyncio.run(main.process_pending_batch(items, store, None, {}, sem, msg_events=msg_events))
+        assert len(batch_calls) == 1 and len(batch_calls[0]) == 2
+        assert single_calls == []
+        assert len(added) == 2 and len(store.active()) == 2
+
+        # Реплай «уехали» в том же буфере: снимает свою отметку локально,
+        # в батч и в одиночный extract не попадает.
+        batch_calls.clear()
+        store2 = Store(60, checkpoint_ttl_minutes=90)
+        msg_events2 = OrderedDict()
+        items2 = [
+            item("Сегедская бусик стоит", 1, now),
+            item("уехали", 2, now + 10, reply_to_msg_id=1),
+        ]
+        asyncio.run(main.process_pending_batch(items2, store2, None, {}, sem, msg_events=msg_events2))
+        assert len(batch_calls) == 1 and len(batch_calls[0]) == 1
+        assert single_calls == []
+        assert not store2.active()
+    finally:
+        main.extract_batch = orig_extract_batch
+        main.extract = orig_extract
+        main.geocode = orig_geocode
+
+
 def test_webapp_auth_and_api():
     token = webapp_auth.sign_map_token(2002, "secret-token", ttl_seconds=600, now=1000)
     assert webapp_auth.verify_map_token(token, "secret-token", now=1100) == 2002

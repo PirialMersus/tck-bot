@@ -172,6 +172,7 @@ def create_web_app(
     user_radii: dict | None = None,
     last_route_requests: dict | None = None,
     active_route_watches: dict | None = None,
+    flush_pending=None,
 ) -> web.Application:
     app = web.Application()
     origins_ref = user_origins if user_origins is not None else {}
@@ -307,6 +308,14 @@ def create_web_app(
         except (TypeError, ValueError):
             radius_m = config.AVOID_RADIUS_M
 
+        # Пользователь явно строит маршрут — сначала доразбираем буфер
+        # сообщений чата, чтобы маршрут учитывал самые свежие отметки.
+        if flush_pending is not None:
+            try:
+                await flush_pending()
+            except Exception:
+                pass
+
         try:
             res = await build_route(http, origin, dest, store.active(), radius_m=radius_m)
         except RouteError as exc:
@@ -401,6 +410,7 @@ async def start_health_server(
     user_radii: dict | None = None,
     last_route_requests: dict | None = None,
     active_route_watches: dict | None = None,
+    flush_pending=None,
 ) -> web.AppRunner:
     app = create_web_app(
         store,
@@ -414,6 +424,7 @@ async def start_health_server(
         user_radii=user_radii,
         last_route_requests=last_route_requests,
         active_route_watches=active_route_watches,
+        flush_pending=flush_pending,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -602,6 +613,80 @@ async def process_group_message(
     return added_events
 
 
+class PendingGroupMessages:
+    """Буфер живых сообщений чата: раз в GROUP_FLUSH_SECONDS (или по
+    достижении GROUP_FLUSH_BATCH_SIZE) отдаём их в Gemini одним батчем."""
+
+    def __init__(self, max_wait_seconds: float = 120.0, batch_size: int = 15):
+        self.max_wait_seconds = max_wait_seconds
+        self.batch_size = batch_size
+        self._items: list[dict] = []
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def enqueue(self, item: dict):
+        self._items.append({**item, "_queued_at": time.monotonic()})
+
+    def due(self, now_mono: float | None = None) -> bool:
+        if not self._items:
+            return False
+        if len(self._items) >= self.batch_size:
+            return True
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        return now_mono - self._items[0]["_queued_at"] >= self.max_wait_seconds
+
+    def take(self) -> list[dict]:
+        items, self._items = self._items, []
+        return items
+
+
+async def process_pending_batch(
+    items: list[dict],
+    store: Store,
+    http,
+    cache,
+    sem: asyncio.Semaphore,
+    storage: SQLiteStorage | None = None,
+    msg_events: OrderedDict | None = None,
+) -> list[Event]:
+    """Разобрать накопленные лайв-сообщения одним батчем Gemini и применить
+    строго в хронологическом порядке (реплеи — локально, как раньше)."""
+    extracted_map: dict[int, list[dict]] = {}
+    candidates = [
+        (idx, it["text"])
+        for idx, it in enumerate(items)
+        if it.get("reply_to_msg_id") is None and should_analyze_message(it["text"])
+    ]
+    batch_size = max(1, config.GROUP_FLUSH_BATCH_SIZE)
+    for start in range(0, len(candidates), batch_size):
+        chunk = candidates[start : start + batch_size]
+        res_dict = await extract_batch(chunk, http=http)
+        if res_dict:
+            for idx_item, _ in chunk:
+                extracted_map[idx_item] = res_dict.get(idx_item, [])
+
+    added_events: list[Event] = []
+    for idx, it in enumerate(items):
+        added = await process_group_message(
+            it["text"],
+            it["ts"],
+            store,
+            http,
+            cache,
+            sem,
+            storage=storage,
+            chat_id=it.get("chat_id"),
+            msg_id=it.get("msg_id"),
+            reply_to_msg_id=it.get("reply_to_msg_id"),
+            msg_events=msg_events,
+            pre_extracted=extracted_map.get(idx),
+            is_edit=bool(it.get("is_edit")),
+        )
+        added_events.extend(added)
+    return added_events
+
+
 async def warmup_history(
     tg,
     groups: list[int],
@@ -739,8 +824,60 @@ async def main():
 
     tg = TelegramClient(StringSession(config.TG_SESSION), config.TG_API_ID, config.TG_API_HASH)
     bot = Bot(config.BOT_TOKEN)
+    pending_messages = PendingGroupMessages(
+        max_wait_seconds=config.GROUP_FLUSH_SECONDS,
+        batch_size=config.GROUP_FLUSH_BATCH_SIZE,
+    )
+    _pending_flush_lock = asyncio.Lock()
+    _last_force_flush_ts = [0.0]
+
+    async def flush_pending_now() -> list[Event]:
+        async with _pending_flush_lock:
+            items = pending_messages.take()
+            if not items:
+                return []
+            try:
+                added = await process_pending_batch(
+                    items, store, http, cache, sem, storage=storage, msg_events=msg_events
+                )
+            except Exception as exc:
+                log.warning("flush_pending error: %s", type(exc).__name__)
+                await bot_module.report_user_error_to_admin(
+                    bot,
+                    None,
+                    "Обработчик отложенных сообщений групп",
+                    f"{type(exc).__name__}: {exc}",
+                )
+                return []
+            if added:
+                await notify_route_watchers(bot, added, active_route_watches, user_alerts)
+            return added
+
+    async def flush_pending_on_demand() -> list[Event]:
+        # Явный запрос пользователя (/events, маршрут): доразбираем буфер
+        # сейчас, но не чаще раза в 20 секунд, чтобы ожидание маршрута не
+        # превращалось в лавину батчей при частых запросах.
+        if not len(pending_messages):
+            return []
+        now_mono = time.monotonic()
+        if now_mono - _last_force_flush_ts[0] < 20.0:
+            return []
+        _last_force_flush_ts[0] = now_mono
+        return await flush_pending_now()
+
+    # bot.py дёргает этот хук перед чтением активных отметок (/events,
+    # построение маршрута, /status), чтобы показывать свежие данные.
+    store.flush_pending = flush_pending_on_demand
+
+    async def pending_flush_loop():
+        while True:
+            await asyncio.sleep(1.0)
+            if pending_messages.due():
+                await flush_pending_now()
+
     runner = None
     warmup_task = None
+    pending_flush_task = None
     telethon_watchdog_task = None
 
     try:
@@ -756,56 +893,36 @@ async def main():
             try:
                 reply_obj = getattr(ev.message, "reply_to", None)
                 reply_to_id = getattr(reply_obj, "reply_to_msg_id", None) if reply_obj else getattr(ev.message, "reply_to_msg_id", None)
-                added = await process_group_message(
-                    ev.raw_text or "",
-                    ev.message.date.timestamp(),
-                    store,
-                    http,
-                    cache,
-                    sem,
-                    storage=storage,
-                    chat_id=ev.chat_id,
-                    msg_id=ev.message.id,
-                    reply_to_msg_id=reply_to_id,
-                    msg_events=msg_events,
+                # Не разбираем по одному: копим в буфер, флаш — батчем раз в
+                # GROUP_FLUSH_SECONDS или по 15 сообщений (см. pending_flush_loop).
+                pending_messages.enqueue(
+                    {
+                        "text": ev.raw_text or "",
+                        "ts": ev.message.date.timestamp(),
+                        "chat_id": ev.chat_id,
+                        "msg_id": ev.message.id,
+                        "reply_to_msg_id": reply_to_id,
+                        "is_edit": False,
+                    }
                 )
-                if added:
-                    await notify_route_watchers(bot, added, active_route_watches, user_alerts)
             except Exception as exc:
                 log.warning("on_new_message error: %s", type(exc).__name__)
-                await bot_module.report_user_error_to_admin(
-                    bot,
-                    None,
-                    "Слушатель новых сообщений в группах",
-                    f"{type(exc).__name__}: {exc}",
-                )
 
         async def on_edited_message(ev):
             runtime_stats["last_group_msg_ts"] = time.time()
             try:
-                added = await process_group_message(
-                    ev.raw_text or "",
-                    ev.message.date.timestamp(),
-                    store,
-                    http,
-                    cache,
-                    sem,
-                    storage=storage,
-                    chat_id=ev.chat_id,
-                    msg_id=ev.message.id,
-                    msg_events=msg_events,
-                    is_edit=True,
+                pending_messages.enqueue(
+                    {
+                        "text": ev.raw_text or "",
+                        "ts": ev.message.date.timestamp(),
+                        "chat_id": ev.chat_id,
+                        "msg_id": ev.message.id,
+                        "reply_to_msg_id": None,
+                        "is_edit": True,
+                    }
                 )
-                if added:
-                    await notify_route_watchers(bot, added, active_route_watches, user_alerts)
             except Exception as exc:
                 log.warning("on_edited_message error: %s", type(exc).__name__)
-                await bot_module.report_user_error_to_admin(
-                    bot,
-                    None,
-                    "Слушатель изменённых сообщений в группах",
-                    f"{type(exc).__name__}: {exc}",
-                )
 
         tg.add_event_handler(on_new_message, events.NewMessage(chats=config.GROUPS, incoming=True))
         tg.add_event_handler(on_edited_message, events.MessageEdited(chats=config.GROUPS, incoming=True))
@@ -840,7 +957,9 @@ async def main():
             user_radii=user_radii,
             last_route_requests=last_route_requests,
             active_route_watches=active_route_watches,
+            flush_pending=flush_pending_on_demand,
         )
+        pending_flush_task = asyncio.create_task(pending_flush_loop())
         warmup_task = asyncio.create_task(
             warmup_history(
                 tg,
@@ -865,7 +984,7 @@ async def main():
         log.info("запущено: слежу за %d групп(ами)", len(config.GROUPS))
         await asyncio.gather(tg.run_until_disconnected(), dp.start_polling(bot))
     finally:
-        for task in (warmup_task, telethon_watchdog_task):
+        for task in (warmup_task, pending_flush_task, telethon_watchdog_task):
             if task is not None and not task.done():
                 task.cancel()
         if runner is not None:

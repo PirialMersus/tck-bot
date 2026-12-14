@@ -42,6 +42,12 @@ CITY_RADIUS_KM = float(os.getenv("CITY_RADIUS_KM") or 40)
 TTL_MINUTES = int(os.getenv("TTL_MINUTES") or 60)
 CHECKPOINT_TTL_MINUTES = int(os.getenv("CHECKPOINT_TTL_MINUTES") or 90)
 AVOID_RADIUS_M = int(os.getenv("AVOID_RADIUS_M") or 350)
+# Живые сообщения чата не шлём в Gemini по одному: копим буфер и разбираем
+# батчем раз в GROUP_FLUSH_SECONDS или по достижении GROUP_FLUSH_BATCH_SIZE.
+# Лимит квоты считается в запросах, поэтому батч из 15 сообщений вместо
+# 15 одиночных запросов экономит дневной лимит примерно в 15 раз.
+GROUP_FLUSH_SECONDS = int(os.getenv("GROUP_FLUSH_SECONDS") or 120)
+GROUP_FLUSH_BATCH_SIZE = int(os.getenv("GROUP_FLUSH_BATCH_SIZE") or 15)
 WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 REQUIRE_WEBAPP_AUTH = _bool("REQUIRE_WEBAPP_AUTH", bool(BOT_TOKEN))
 
