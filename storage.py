@@ -67,6 +67,10 @@ class SQLiteStorage:
                 expires_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS notified_users (
+                user_id INTEGER PRIMARY KEY,
+                notified_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS support_targets (
                 admin_msg_id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -365,6 +369,32 @@ class SQLiteStorage:
     async def delete_user(self, user_id: int):
         async with self._lock:
             await asyncio.to_thread(self._delete_user_sync, user_id)
+
+    # Реестр «админу уже сообщали про этого нового пользователя».
+    # Намеренно НЕ чистится в delete_user: вернувшийся после удаления
+    # юзер не должен снова приходить как новый.
+    def _mark_user_notified_sync(self, user_id: int, now: float) -> bool:
+        conn = self._ensure_conn_sync()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO notified_users (user_id, notified_at) VALUES (?, ?)",
+            (int(user_id), now),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+    async def mark_user_notified(self, user_id: int, now: float | None = None) -> bool:
+        now = now if now is not None else time.time()
+        async with self._lock:
+            return await asyncio.to_thread(self._mark_user_notified_sync, int(user_id), now)
+
+    def _load_notified_users_sync(self) -> list[int]:
+        conn = self._ensure_conn_sync()
+        rows = conn.execute("SELECT user_id FROM notified_users ORDER BY user_id").fetchall()
+        return [int(r["user_id"]) for r in rows]
+
+    async def load_notified_users(self) -> list[int]:
+        async with self._lock:
+            return await asyncio.to_thread(self._load_notified_users_sync)
 
     def _load_users_sync(self) -> list[dict]:
         conn = self._ensure_conn_sync()

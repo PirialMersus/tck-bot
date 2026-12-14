@@ -814,6 +814,9 @@ def _compose_events_map_sync(
     markers_draw = ImageDraw.Draw(markers_layer)
     symbol_font = _load_font(18, bold=True)
     label_font = _load_font(16, bold=True)
+    # Подписей улиц на обзорной картинке намеренно нет: на живой
+    # подложке они дают кашу. Только номерные метки; улицы — в
+    # текстовом списке под картой и на интерактивной карте.
     _draw_event_markers_and_labels(
         markers_draw,
         visible_events,
@@ -821,12 +824,8 @@ def _compose_events_map_sync(
         symbol_font,
         label_font,
         now,
-        label_limit=None,
+        label_limit=0,
         numbered=True,
-        show_age=False,
-        place_limit=18,
-        label_prefix_number=False,
-        max_overlap_area=300,
     )
 
     _draw_events_hud(markers_layer, all_events, [ev for ev, _, _ in visible_events])

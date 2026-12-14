@@ -370,8 +370,14 @@ def test_store_and_sqlite():
             assert await db.get_gemini_text_cache("normalize:преображенка 24") == "вул. Преображенська, 24"
             assert await db.get_gemini_text_cache("normalize:нет такого") is None
             assert await db.get_gemini_text_cache("normalize:преображенка 24", now=now + 7200) is None
+            # Реестр уведомлений: первый захват — True, повторный — False,
+            # и удаление юзера реестр не трогает (вернувшийся не «новый»).
+            assert await db.mark_user_notified(101) is True
+            assert await db.mark_user_notified(101) is False
             await db.delete_user(101)
             assert await db.load_users() == []
+            assert await db.load_notified_users() == [101]
+            assert await db.mark_user_notified(101) is False
         finally:
             await db.close()
 
@@ -686,10 +692,25 @@ def test_map_render():
             img = Image.open(io.BytesIO(img_bytes))
             assert img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
 
-        ev_map_bytes = asyncio.run(map_render.render_events_map(object(), events, 350, city_center=(46.4825, 30.7233)))
+        # Обзорная картинка — без подписей улиц вообще (только номерные
+        # метки): плашки на живой подложке дают кашу.
+        _orig_draw_labels = map_render._draw_event_markers_and_labels
+        _captured_label_kwargs: dict = {}
+
+        def _spy_draw_labels(*args, **kwargs):
+            _captured_label_kwargs.update(kwargs)
+            return _orig_draw_labels(*args, **kwargs)
+
+        map_render._draw_event_markers_and_labels = _spy_draw_labels
+        try:
+            ev_map_bytes = asyncio.run(map_render.render_events_map(object(), events, 350, city_center=(46.4825, 30.7233)))
+        finally:
+            map_render._draw_event_markers_and_labels = _orig_draw_labels
         assert ev_map_bytes is not None and ev_map_bytes.startswith(b"\xff\xd8\xff")
         ev_img = Image.open(io.BytesIO(ev_map_bytes))
         assert ev_img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
+        assert _captured_label_kwargs.get("label_limit") == 0
+        assert _captured_label_kwargs.get("numbered") is True
         assert asyncio.run(map_render.render_events_map(object(), [], 350)) is None
         assert asyncio.run(map_render.render_events_map(None, events, 350)) is None
 
@@ -740,9 +761,10 @@ def test_map_render():
         )
         assert len(_occupied) == 2 * len(_cluster)
 
-        # Обзорные параметры (короткая подпись без номера, порог перекрытия):
-        # подписей не меньше 20 из 25, и ни одна не залезает на метки
-        # сильнее порога — это середина между «кашей из плашек» и «одними номерками».
+        # Селективный режим функции (короткая подпись без номера, порог
+        # перекрытия): подписей не меньше 20 из 25, и ни одна не залезает
+        # на метки сильнее порога. На обзорной картинке он больше не
+        # используется — там label_limit=0, см. проверку выше.
         _occupied2: list = []
         map_render._draw_event_markers_and_labels(
             _ImageDraw.Draw(_overlay),
@@ -1240,6 +1262,7 @@ def test_bot_commands_and_modes():
         assert "my_chat_member" in dp.resolve_used_update_types()
 
         tg_bot = FakeTelegramBot()
+        bot._NOTIFIED_NEW_USERS.clear()
         user_origins = {}
         known_users = set()
         user_places = {}
@@ -1255,7 +1278,8 @@ def test_bot_commands_and_modes():
         assert m_help.answers[0][1].get("reply_markup") == bot.MAIN_KEYBOARD
         assert 2002 in known_users
         assert len(tg_bot.sent_messages) == 1 and tg_bot.sent_messages[0][0] == 777
-        assert "начал пользоваться ботом" in tg_bot.sent_messages[0][1]
+        assert "Новый пользователь" in tg_bot.sent_messages[0][1]
+        assert "начал пользоваться ботом" not in tg_bot.sent_messages[0][1]
 
         store = Store(60, checkpoint_ttl_minutes=90)
         m_ev_empty = FakeMessage("/events", user_id=2002, chat_id=2002, tg_bot=tg_bot)
@@ -1412,8 +1436,25 @@ def test_bot_commands_and_modes():
             new_chat_member=SimpleNamespace(status="kicked"),
             bot=tg_bot,
         )
+        _admin_msgs_before_ban = len(tg_bot.sent_messages)
         asyncio.run(bot.on_my_chat_member(ev_ban, user_origins, known_users))
         assert 2002 not in user_origins and 2002 not in known_users
+        # Про блокировку/удаление админу тихо: никаких новых сообщений.
+        assert len(tg_bot.sent_messages) == _admin_msgs_before_ban
+        assert 2002 in bot._NOTIFIED_NEW_USERS
+
+        # Вернувшийся после блокировки юзер снова known, но админу
+        # как новый/возобновившийся не приходит — уже был.
+        ev_back = SimpleNamespace(
+            chat=SimpleNamespace(type="private"),
+            from_user=SimpleNamespace(id=2002, username="alex", first_name="Алекс", last_name="", full_name="Алекс"),
+            old_chat_member=SimpleNamespace(status="kicked"),
+            new_chat_member=SimpleNamespace(status="member"),
+            bot=tg_bot,
+        )
+        asyncio.run(bot.on_my_chat_member(ev_back, user_origins, known_users))
+        assert 2002 in known_users
+        assert len(tg_bot.sent_messages) == _admin_msgs_before_ban
     finally:
         bot.geocode_detailed = orig_geocode
         bot.normalize_place = orig_normalize

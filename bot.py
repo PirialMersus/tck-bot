@@ -115,6 +115,11 @@ MAIN_KEYBOARD = _build_keyboard()
 ADMIN_KEYBOARD = _build_keyboard([[KeyboardButton(text=BTN_ACTIVE_USERS), KeyboardButton(text=BTN_STATUS)]])
 
 USER_LABELS: dict[int, str] = {}
+# Кому админу уже приходило «Новый пользователь». Намеренно не чистим
+# в _purge_user_data: вернувшийся после удаления/блокировки юзер не
+# должен снова приходить как новый. Персистится в notified_users (SQLite)
+# и в Telegram-снепшоте, чтобы переживать редеплои с эфемерной БД.
+_NOTIFIED_NEW_USERS: set[int] = set()
 USER_ORIGIN_META: dict[int, dict] = {}
 WAITING_SUPPORT_USERS: set[int] = set()
 SUPPORT_REPLY_TARGETS: dict[int, int] = {}
@@ -362,6 +367,37 @@ async def report_user_error_to_admin(bot, user, stage: str, error_text: str, use
     await _notify_admin(bot, "\n".join(lines))
 
 
+async def _claim_new_user_notification(user_id: int, storage=None) -> bool:
+    """Захватить право один раз сообщить админу про нового пользователя.
+
+    True — это первый раз за всё время (надо сообщать), False — админ
+    уже знает этого юзера: он в памяти, в SQLite или пришёл из снепшота.
+    Захват атомарный через storage.mark_user_notified, чтобы параллельные
+    апдейты одного юзера не плодили дубли.
+    """
+    if user_id in _NOTIFIED_NEW_USERS:
+        return False
+    claimed = True
+    marker = getattr(storage, "mark_user_notified", None) if storage is not None else None
+    if marker is not None:
+        try:
+            claimed = bool(await marker(user_id))
+        except Exception as exc:
+            log.warning("mark_user_notified failed: %s", type(exc).__name__)
+            claimed = True
+    _NOTIFIED_NEW_USERS.add(user_id)
+    return claimed
+
+
+async def _notify_about_new_user(user, bot, storage=None) -> bool:
+    if user is None or user.id == config.ALLOWED_USER_ID:
+        return False
+    if not await _claim_new_user_notification(user.id, storage=storage):
+        return False
+    await _notify_admin(bot, f"🆕 Новый пользователь:\n{_format_user(user)}")
+    return True
+
+
 async def _ensure_user_registered(user, bot, known_users: set, storage=None):
     if user is None:
         return
@@ -369,22 +405,31 @@ async def _ensure_user_registered(user, bot, known_users: set, storage=None):
     USER_LABELS[user.id] = label
     if storage is not None:
         await storage.upsert_user(user.id, label)
-    if user.id in known_users:
-        return
+    was_known = user.id in known_users
     known_users.add(user.id)
-    if user.id != config.ALLOWED_USER_ID:
-        await _notify_admin(bot, f"🟢 Пользователь начал пользоваться ботом:\n{label}")
+    if was_known:
+        # Юзер уже был в known_users (например, подгружен из БД при
+        # старте): молча помечаем его уведомлённым, чтобы после purge
+        # он не пришёл админу как новый. Пишем в storage один раз —
+        # только пока его нет в реестре.
+        if user.id not in _NOTIFIED_NEW_USERS:
+            _NOTIFIED_NEW_USERS.add(user.id)
+            marker = getattr(storage, "mark_user_notified", None) if storage is not None else None
+            if marker is not None:
+                try:
+                    await marker(user.id)
+                except Exception as exc:
+                    log.warning("mark_user_notified failed: %s", type(exc).__name__)
+        return
+    await _notify_about_new_user(user, bot, storage=storage)
 
 
 async def _handle_forbidden(user, bot, user_origins: dict, known_users: set, storage=None, **extra_dicts):
     if user is None:
         return
+    # Тихо чистим данные: про блокировки/удаления админу отдельно не
+    # сообщаем — нужно только первое «Новый пользователь».
     await _purge_user_data(user.id, user_origins, known_users, storage=storage, **extra_dicts)
-    if user.id != config.ALLOWED_USER_ID:
-        await _notify_admin(
-            bot,
-            f"🔴 Пользователь заблокировал бота:\n{_format_user(user)}\nВсе данные пользователя удалены.",
-        )
 
 
 async def _safe_chat_action(message: Message, action: str, user_origins: dict, known_users: set, storage=None, target_user=None) -> bool:
@@ -578,24 +623,11 @@ async def on_my_chat_member(
             last_route_requests=last_route_requests,
             active_route_watches=active_route_watches,
         )
-        if user.id != config.ALLOWED_USER_ID:
-            verb = "заблокировал бота" if new_status == "kicked" else "остановил бота"
-            await _notify_admin(
-                event.bot,
-                f"🔴 Пользователь {verb}:\n{_format_user(user)}\nВсе данные пользователя удалены.",
-            )
+        # Про блокировку/удаление админу не сообщаем: данные просто
+        # вычищены выше, а вернувшийся юзер не придёт как новый
+        # (реестр уведомлённых purge не трогает).
     elif new_status == "member" and old_status in {"kicked", "left", None}:
-        label = _format_user(user)
-        USER_LABELS[user.id] = label
-        if storage is not None:
-            await storage.upsert_user(user.id, label)
-        if user.id not in known_users:
-            known_users.add(user.id)
-            if user.id != config.ALLOWED_USER_ID:
-                await _notify_admin(
-                    event.bot,
-                    f"🟢 Пользователь начал/возобновил работу с ботом:\n{label}",
-                )
+        await _ensure_user_registered(user, event.bot, known_users, storage=storage)
 
 
 @router.error()

@@ -944,6 +944,10 @@ async def main():
     for row in await storage.load_users():
         uid = int(row["user_id"])
         known_users.add(uid)
+        # Уже существующие юзеры админу не «новы»: помечаем уведомлёнными
+        # (в памяти и в реестре), чтобы после purge они не пришли снова.
+        bot_module._NOTIFIED_NEW_USERS.add(uid)
+        await storage.mark_user_notified(uid)
         bot_module.USER_LABELS[uid] = str(row["label"])
         if row["origin_lat"] is not None and row["origin_lon"] is not None:
             user_origins[uid] = (float(row["origin_lat"]), float(row["origin_lon"]))
@@ -962,6 +966,9 @@ async def main():
         if row["radius_m"] is not None:
             user_radii[uid] = int(row["radius_m"])
         user_alerts[uid] = bool(row["alerts_enabled"])
+
+    for _notified_uid in await storage.load_notified_users():
+        bot_module._NOTIFIED_NEW_USERS.add(int(_notified_uid))
 
     tg = TelegramClient(StringSession(config.TG_SESSION), config.TG_API_ID, config.TG_API_HASH)
     bot = Bot(config.BOT_TOKEN)
@@ -1019,6 +1026,11 @@ async def main():
                 cursors[gid] = await storage.get_cursor(gid)
             except Exception:
                 pass
+        notified_ids = set(bot_module._NOTIFIED_NEW_USERS)
+        try:
+            notified_ids.update(await storage.load_notified_users())
+        except Exception:
+            pass
         return {
             "v": 1,
             "saved_at": int(time.time()),
@@ -1034,6 +1046,7 @@ async def main():
                 for e in store.active()
             ],
             "cursors": cursors,
+            "notified_user_ids": sorted(int(uid) for uid in notified_ids),
         }
 
     async def maybe_save_snapshot(force: bool = False) -> bool:
@@ -1090,11 +1103,21 @@ async def main():
                 }
                 if snap_cursors:
                     await storage.set_cursors(snap_cursors)
+                snap_notified = 0
+                for _raw_uid in snap.get("notified_user_ids") or []:
+                    try:
+                        _nuid = int(_raw_uid)
+                    except (TypeError, ValueError):
+                        continue
+                    bot_module._NOTIFIED_NEW_USERS.add(_nuid)
+                    await storage.mark_user_notified(_nuid)
+                    snap_notified += 1
                 log.info(
-                    "восстановлено из Telegram-снепшота: отметок в БД=%d, в store=%d, курсоров=%d",
+                    "восстановлено из Telegram-снепшота: отметок в БД=%d, в store=%d, курсоров=%d, уведомлённых юзеров=%d",
                     len(snap_events),
                     restored,
                     len(snap_cursors),
+                    snap_notified,
                 )
             except Exception as exc:
                 log.warning("snapshot apply failed: %s", type(exc).__name__)
