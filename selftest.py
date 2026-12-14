@@ -1277,7 +1277,8 @@ def test_bot_ui_and_menu():
     assert len(rows) == 2
     assert [btn.text for btn in rows[0]] == [bot.BTN_LOCATION, bot.BTN_EVENTS]
     assert not rows[0][0].request_location  # часть клиентов игнорирует такую кнопку
-    assert [btn.text for btn in rows[1]] == [bot.BTN_REPEAT, bot.BTN_HELP, bot.BTN_SUPPORT]
+    assert [btn.text for btn in rows[1]] == [bot.BTN_REPEAT, bot.BTN_HELP]
+    assert bot.BTN_HELP not in (bot.BTN_HELP_LEGACY, bot.BTN_SUPPORT)
     admin_rows = bot.ADMIN_KEYBOARD.keyboard
     assert len(admin_rows) == 3
     assert [btn.text for btn in admin_rows[2]] == [bot.BTN_ACTIVE_USERS, bot.BTN_STATUS]

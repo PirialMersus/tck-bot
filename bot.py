@@ -79,7 +79,12 @@ BOT_COMMANDS = [
 BTN_LOCATION = "📍 Моя геопозиция"
 BTN_EVENTS = "📡 Активные отметки"
 BTN_REPEAT = "🔄 Повторить"
-BTN_HELP = "📖 Инструкция"
+BTN_HELP = "❓ Помощь"
+# Редкие «Инструкция»/«Поддержка» объединены в одну кнопку «Помощь»:
+# она показывает инструкцию, под которой есть кнопка в поддержку
+# (плюс /support в меню команд). Старые подписи держим только как
+# обработчики для клиентов со старой клавиатурой в кэше.
+BTN_HELP_LEGACY = "📖 Инструкция"
 BTN_SUPPORT = "💬 Поддержка"
 BTN_ACTIVE_USERS = "👥 Активные юзеры"
 BTN_STATUS = "📊 Статус"
@@ -90,7 +95,7 @@ BASE_KEYBOARD_ROWS = [
     # Обычная текстовая кнопка + обработчик с инструкцией работают везде,
     # а саму геопозицию клиент пришлёт через меню вложений.
     [KeyboardButton(text=BTN_LOCATION), KeyboardButton(text=BTN_EVENTS)],
-    [KeyboardButton(text=BTN_REPEAT), KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_SUPPORT)],
+    [KeyboardButton(text=BTN_REPEAT), KeyboardButton(text=BTN_HELP)],
 ]
 
 
@@ -960,6 +965,7 @@ async def _execute_and_send_route(
 @router.message(Command("start"))
 @router.message(Command("help"))
 @router.message(F.text == BTN_HELP)
+@router.message(F.text == BTN_HELP_LEGACY)
 async def on_help(
     message: Message,
     user_origins: dict,
