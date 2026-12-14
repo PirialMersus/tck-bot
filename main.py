@@ -684,6 +684,18 @@ async def process_pending_batch(
             is_edit=bool(it.get("is_edit")),
         )
         added_events.extend(added)
+
+    if storage is not None:
+        cursors: dict[int, int] = {}
+        for it in items:
+            cid, mid = it.get("chat_id"), it.get("msg_id")
+            if cid is not None and mid:
+                cursors[cid] = max(cursors.get(cid, 0), int(mid))
+        if cursors:
+            try:
+                await storage.set_cursors(cursors)
+            except Exception as exc:
+                log.warning("set_cursors failed: %s", type(exc).__name__)
     return added_events
 
 
@@ -701,6 +713,18 @@ async def warmup_history(
     runtime_stats: dict | None = None,
 ):
     cutoff = time.time() - ttl_minutes * 60
+    # Курсор последнего обработанного сообщения: уже виденные сообщения
+    # повторно в Gemini не гоняем (актуально, когда БД пережила рестарт).
+    known_cursors: dict[int, int] = {}
+    if storage is not None:
+        get_cursor = getattr(storage, "get_cursor", None)
+        if get_cursor is not None:
+            for chat_id in groups:
+                try:
+                    known_cursors[chat_id] = int(await get_cursor(chat_id))
+                except Exception as exc:
+                    log.warning("get_cursor failed for %s: %s", chat_id, type(exc).__name__)
+                    known_cursors[chat_id] = 0
     collected: list[tuple[float, int, int, int | None, str]] = []
     for chat_id in groups:
         try:
@@ -714,6 +738,8 @@ async def warmup_history(
                 if len(text) < 4:
                     continue
                 msg_id = getattr(msg, "id", None) or 0
+                if msg_id and msg_id <= known_cursors.get(chat_id, 0):
+                    continue
                 reply_obj = getattr(msg, "reply_to", None)
                 reply_to_id = getattr(reply_obj, "reply_to_msg_id", None) if reply_obj else getattr(msg, "reply_to_msg_id", None)
                 collected.append((ts, chat_id, msg_id, reply_to_id, text))
@@ -755,6 +781,19 @@ async def warmup_history(
             msg_events=msg_events,
             pre_extracted=pre,
         )
+
+    if storage is not None and collected:
+        set_cursors = getattr(storage, "set_cursors", None)
+        if set_cursors is not None:
+            new_cursors: dict[int, int] = {}
+            for _, cid, mid, _, _ in collected:
+                if mid:
+                    new_cursors[cid] = max(new_cursors.get(cid, 0), int(mid))
+            if new_cursors:
+                try:
+                    await set_cursors(new_cursors)
+                except Exception as exc:
+                    log.warning("set_cursors after warmup failed: %s", type(exc).__name__)
 
     if runtime_stats is not None:
         runtime_stats["warmup_done"] = True

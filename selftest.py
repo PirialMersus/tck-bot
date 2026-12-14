@@ -729,6 +729,16 @@ def test_pending_batch_flush():
             return (46.47, 30.72, "Привоз")
         return None
 
+    class FakeStorage:
+        def __init__(self):
+            self.cursors = {}
+
+        async def save_events(self, events):
+            pass
+
+        async def set_cursors(self, cursors):
+            self.cursors.update(cursors)
+
     def item(text, msg_id, ts, reply_to_msg_id=None, is_edit=False):
         return {"text": text, "ts": ts, "chat_id": 555, "msg_id": msg_id, "reply_to_msg_id": reply_to_msg_id, "is_edit": is_edit}
 
@@ -760,10 +770,12 @@ def test_pending_batch_flush():
             item("Сегедская бусик стоит", 1, now),
             item("Оливки на углу Привоза стоят", 2, now + 5),
         ]
-        added = asyncio.run(main.process_pending_batch(items, store, None, {}, sem, msg_events=msg_events))
+        fake_storage = FakeStorage()
+        added = asyncio.run(main.process_pending_batch(items, store, None, {}, sem, storage=fake_storage, msg_events=msg_events))
         assert len(batch_calls) == 1 and len(batch_calls[0]) == 2
         assert single_calls == []
         assert len(added) == 2 and len(store.active()) == 2
+        assert fake_storage.cursors == {555: 2}
 
         # Реплай «уехали» в том же буфере: снимает свою отметку локально,
         # в батч и в одиночный extract не попадает.
@@ -778,10 +790,58 @@ def test_pending_batch_flush():
         assert len(batch_calls) == 1 and len(batch_calls[0]) == 1
         assert single_calls == []
         assert not store2.active()
+
+        # Warmup с курсором выше всей истории: ничего не собирает и не зовёт
+        # ни батч, ни одиночный extract — повторные запросы не тратятся.
+        batch_calls.clear()
+        single_calls.clear()
+
+        class CursorMsg:
+            def __init__(self, msg_id, ts, text):
+                self.id = msg_id
+                self.date = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+                self.raw_text = text
+                self.reply_to = None
+
+        class CursorTg:
+            async def iter_messages(self, chat_id, limit=80):
+                yield CursorMsg(10, now - 60, "Сегедская бусик стоит")
+                yield CursorMsg(9, now - 120, "Сегедская бусик стоит")
+
+        class CursorStorage(FakeStorage):
+            async def get_cursor(self, chat_id):
+                return 999
+
+        store3 = Store(60, checkpoint_ttl_minutes=90)
+        asyncio.run(
+            main.warmup_history(
+                CursorTg(), [555], 90, store3, None, {}, sem,
+                storage=CursorStorage(), msg_events=OrderedDict(),
+            )
+        )
+        assert batch_calls == [] and single_calls == []
+        assert not store3.active()
     finally:
         main.extract_batch = orig_extract_batch
         main.extract = orig_extract
         main.geocode = orig_geocode
+
+
+def test_chat_cursor_storage():
+    async def run():
+        storage = SQLiteStorage(":memory:")
+        await storage.init()
+        try:
+            assert await storage.get_cursor(555) == 0
+            await storage.set_cursors({555: 42, 777: 7})
+            assert await storage.get_cursor(555) == 42
+            assert await storage.get_cursor(777) == 7
+            await storage.set_cursors({555: 41})
+            assert await storage.get_cursor(555) == 42
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
 
 
 def test_webapp_auth_and_api():

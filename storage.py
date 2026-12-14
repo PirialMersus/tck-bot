@@ -66,6 +66,11 @@ class SQLiteStorage:
                 user_id INTEGER NOT NULL,
                 created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_cursors (
+                chat_id INTEGER PRIMARY KEY,
+                last_msg_id INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
         conn.commit()
@@ -318,6 +323,39 @@ class SQLiteStorage:
     async def save_support_target(self, admin_msg_id: int, user_id: int):
         async with self._lock:
             await asyncio.to_thread(self._save_support_target_sync, admin_msg_id, user_id, time.time())
+
+    def _get_cursor_sync(self, chat_id: int) -> int:
+        conn = self._ensure_conn_sync()
+        row = conn.execute(
+            "SELECT last_msg_id FROM chat_cursors WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        return int(row["last_msg_id"]) if row is not None else 0
+
+    async def get_cursor(self, chat_id: int) -> int:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_cursor_sync, int(chat_id))
+
+    def _set_cursors_sync(self, cursors: dict[int, int], now: float):
+        conn = self._ensure_conn_sync()
+        conn.executemany(
+            """
+            INSERT INTO chat_cursors (chat_id, last_msg_id, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                last_msg_id = max(chat_cursors.last_msg_id, excluded.last_msg_id),
+                updated_at = excluded.updated_at
+            """,
+            [(int(cid), int(mid), now) for cid, mid in cursors.items()],
+        )
+        conn.commit()
+
+    async def set_cursors(self, cursors: dict[int, int]):
+        # Курсор последнего обработанного сообщения по каждому чату: с ним
+        # warmup после (ре)старта не гоняет в Gemini уже виденные сообщения.
+        # Имеет смысл только вместе с БД на постоянном диске (см. README).
+        if not cursors:
+            return
+        async with self._lock:
+            await asyncio.to_thread(self._set_cursors_sync, dict(cursors), time.time())
 
     def _get_support_target_sync(self, admin_msg_id: int) -> int | None:
         conn = self._ensure_conn_sync()
