@@ -85,7 +85,11 @@ BTN_ACTIVE_USERS = "👥 Активные юзеры"
 BTN_STATUS = "📊 Статус"
 
 BASE_KEYBOARD_ROWS = [
-    [KeyboardButton(text=BTN_LOCATION, request_location=True), KeyboardButton(text=BTN_EVENTS)],
+    # Без request_location=True: часть клиентов (например, macOS-версии)
+    # такую кнопку просто игнорируют — нажатие не доходит до бота вообще.
+    # Обычная текстовая кнопка + обработчик с инструкцией работают везде,
+    # а саму геопозицию клиент пришлёт через меню вложений.
+    [KeyboardButton(text=BTN_LOCATION), KeyboardButton(text=BTN_EVENTS)],
     [KeyboardButton(text=BTN_REPEAT), KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_SUPPORT)],
 ]
 
@@ -113,7 +117,7 @@ HELP = (
     "Строю маршруты в обход свежих отметок ТЦК, патрулей и блокпостов из городских чатов.\n\n"
     "<b>Как построить маршрут</b>\n"
     "1️⃣ <b>В одно касание от вас</b>\n"
-    "Нажмите <b>📍 Моя геопозиция</b> внизу (или отправьте Live Location) и затем напишите, куда едете.\n\n"
+    "Нажмите <b>📍 Моя геопозиция</b> внизу и пришлите геопозицию через 📎-скрепку (или отправьте Live Location), затем напишите, куда едете.\n\n"
     "2️⃣ <b>Одной строкой</b> — напишите откуда и куда простыми словами:\n"
     "• <code>Преображенская 24 -&gt; Аркадия</code>\n"
     "• <code>Преображенская 24 на Аркадию</code>\n"
@@ -1205,6 +1209,9 @@ async def _send_events_overview(
     if status_line:
         summary += f"\n{status_line}"
 
+    # Карту рендерим заранее, но отправляем после списка: сначала текст со
+    # списком отметок, затем скриншот карты уже с кнопками действий.
+    map_jpg = None
     if http is not None:
         await _safe_chat_action(message, "upload_photo", user_origins, known_users, storage=storage, target_user=user)
         map_jpg = await render_events_map(
@@ -1213,37 +1220,32 @@ async def _send_events_overview(
             config.AVOID_RADIUS_M,
             city_center=(config.CITY_LAT, config.CITY_LON),
         )
-        if map_jpg:
-            photo = BufferedInputFile(map_jpg, filename="events.jpg")
-            combined = f"{summary}\n\n{list_text}"
-            if len(combined) <= 1024:
-                await _safe_answer_photo(
-                    message,
-                    photo,
-                    combined,
-                    user_origins,
-                    known_users,
-                    storage=storage,
-                    target_user=user,
-                    reply_markup=events_markup,
-                )
-                return
-            sent_photo = await _safe_answer_photo(
-                message,
-                photo,
-                summary[:1024],
-                user_origins,
-                known_users,
-                storage=storage,
-                target_user=user,
-                reply_markup=events_markup,
-            )
-            if sent_photo:
-                await _safe_answer(message, list_text, user_origins, known_users, storage=storage, target_user=user, reply_markup=kb)
-            return
-        await report_user_error_to_admin(message.bot, user, "Отрисовка карты отметок", "render_events_map вернул None")
+        if not map_jpg:
+            await report_user_error_to_admin(message.bot, user, "Отрисовка карты отметок", "render_events_map вернул None")
 
     full_text = f"{summary}\n\n{list_text}" if status_line else list_text
+    if map_jpg:
+        await _safe_answer(
+            message,
+            full_text[:4000],
+            user_origins,
+            known_users,
+            storage=storage,
+            target_user=user,
+            reply_markup=kb,
+        )
+        await _safe_answer_photo(
+            message,
+            BufferedInputFile(map_jpg, filename="events.jpg"),
+            summary[:1024],
+            user_origins,
+            known_users,
+            storage=storage,
+            target_user=user,
+            reply_markup=events_markup,
+        )
+        return
+
     await _safe_answer(
         message,
         full_text[:4000],
@@ -1874,6 +1876,34 @@ async def on_live_location_update(message: Message, user_origins: dict, storage=
     USER_ORIGIN_META[user_id] = {"label": prev_label, "ts": time.time()}
     if storage is not None:
         await storage.set_user_origin(user_id, lat, lon)
+
+
+@router.message(F.text == BTN_LOCATION)
+async def on_location_button(
+    message: Message,
+    user_origins: dict,
+    known_users: set,
+    state: FSMContext | None = None,
+    storage=None,
+):
+    # Кнопка теперь обычная текстовая (request_location часть клиентов
+    # игнорирует): объясняем, как прислать геопозицию через вложения.
+    # Сама геопозиция по-прежнему принимается обработчиком F.location ниже.
+    user_id = message.from_user.id if message.from_user else None
+    if not _is_access_allowed(user_id):
+        return
+    await _ensure_user_registered(message.from_user, message.bot, known_users, storage=storage)
+    await _clear_support_mode(user_id, state)
+    await _safe_answer(
+        message,
+        "📍 Прикрепите геопозицию: кнопка 📎 (скрепка) → «Геопозиция» → отправить.\n"
+        "Или просто напишите адрес места, откуда едете — например: «Преображенская 24 -> Аркадия».\n\n"
+        "Затем напишите, куда едете.",
+        user_origins,
+        known_users,
+        storage=storage,
+        reply_markup=_keyboard_for_user(user_id),
+    )
 
 
 @router.message(F.text & ~F.text.startswith("/"))

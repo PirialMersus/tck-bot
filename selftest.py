@@ -1276,6 +1276,7 @@ def test_bot_ui_and_menu():
     rows = bot.MAIN_KEYBOARD.keyboard
     assert len(rows) == 2
     assert [btn.text for btn in rows[0]] == [bot.BTN_LOCATION, bot.BTN_EVENTS]
+    assert not rows[0][0].request_location  # часть клиентов игнорирует такую кнопку
     assert [btn.text for btn in rows[1]] == [bot.BTN_REPEAT, bot.BTN_HELP, bot.BTN_SUPPORT]
     admin_rows = bot.ADMIN_KEYBOARD.keyboard
     assert len(admin_rows) == 3
@@ -1431,6 +1432,7 @@ def test_bot_ui_and_menu():
                 (8, 777, "Admin", bot.BTN_STATUS),
                 (9, 777, "Admin", "/add checkpoint Дерибасовская"),
                 (10, 777, "Admin", "/remove Дерибасовская"),
+                (16, 2002, "Test", bot.BTN_LOCATION),
             ]
             for idx, uid, name, text in cases:
                 upd = Update(
@@ -1550,6 +1552,11 @@ def test_bot_ui_and_menu():
         send_photos = [m for m in sent if hasattr(m, "photo")]
         assert len(send_photos) == 1
         assert "token=" in send_photos[0].reply_markup.inline_keyboard[0][0].web_app.url
+        # Порядок в /events: сначала список отметок, потом карта.
+        list_idx = next(i for i, m in enumerate(sent) if "активных отметок: всего" in (getattr(m, "text", None) or ""))
+        photo_idx = next(i for i, m in enumerate(sent) if m is send_photos[0])
+        assert list_idx < photo_idx
+        assert any("скрепк" in t.lower() for t in texts)
 
     asyncio.run(verify_menu_buttons())
 
