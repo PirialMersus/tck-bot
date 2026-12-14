@@ -470,7 +470,7 @@ def test_bot_commands_and_modes():
 
         m_help = FakeMessage("/start", user_id=2002, chat_id=2002, username="alex", first_name="Алекс", tg_bot=tg_bot)
         asyncio.run(bot.on_help(m_help, user_origins, known_users))
-        assert "ул. Преображенская, 24 на парк Шевченко" in m_help.answers[0][0]
+        assert "Преображенская 24 на Аркадию" in m_help.answers[0][0]
         assert m_help.answers[0][1].get("parse_mode") == "HTML"
         assert m_help.answers[0][1].get("reply_markup") == bot.MAIN_KEYBOARD
         assert 2002 in known_users
