@@ -59,3 +59,8 @@ REQUIRE_WEBAPP_AUTH = _bool("REQUIRE_WEBAPP_AUTH", bool(BOT_TOKEN))
 DB_PATH = os.getenv("DB_PATH", "data/bot_state.db")
 GEOCODE_CACHE_MAX_SIZE = int(os.getenv("GEOCODE_CACHE_MAX_SIZE") or 2000)
 GEOCODE_CACHE_TTL_HOURS = int(os.getenv("GEOCODE_CACHE_TTL_HOURS") or 168)
+# Кэш текстовых ответов Gemini (normalize_place / extract_route_points):
+# одна и та же разговорная улица у многих пользователей не должна каждый
+# раз заново уходить в Gemini. Неуспешные ответы не кэшируем.
+GEMINI_TEXT_CACHE_MAX_SIZE = int(os.getenv("GEMINI_TEXT_CACHE_MAX_SIZE") or 2000)
+GEMINI_TEXT_CACHE_TTL_HOURS = int(os.getenv("GEMINI_TEXT_CACHE_TTL_HOURS") or 168)

@@ -61,6 +61,12 @@ class SQLiteStorage:
                 alerts_enabled INTEGER NOT NULL DEFAULT 1,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS gemini_text_cache (
+                cache_key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS support_targets (
                 admin_msg_id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -200,6 +206,70 @@ class SQLiteStorage:
         now = now if now is not None else time.time()
         async with self._lock:
             await asyncio.to_thread(self._set_geocode_sync, key, value, ttl_seconds, max_entries, now)
+
+    def _get_gemini_text_sync(self, key: str, now: float) -> str | None:
+        conn = self._ensure_conn_sync()
+        row = conn.execute(
+            "SELECT value, expires_at FROM gemini_text_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        if float(row["expires_at"]) < now:
+            conn.execute("DELETE FROM gemini_text_cache WHERE cache_key = ?", (key,))
+            conn.commit()
+            return None
+        return str(row["value"])
+
+    async def get_gemini_text_cache(self, key: str, now: float | None = None) -> str | None:
+        now = now if now is not None else time.time()
+        async with self._lock:
+            return await asyncio.to_thread(self._get_gemini_text_sync, key, now)
+
+    def _set_gemini_text_sync(
+        self,
+        key: str,
+        value: str,
+        ttl_seconds: float,
+        max_entries: int,
+        now: float,
+    ):
+        conn = self._ensure_conn_sync()
+        conn.execute(
+            """
+            INSERT INTO gemini_text_cache (cache_key, value, expires_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                value=excluded.value,
+                expires_at=excluded.expires_at, updated_at=excluded.updated_at
+            """,
+            (key, value, now + ttl_seconds, now),
+        )
+        conn.execute("DELETE FROM gemini_text_cache WHERE expires_at < ?", (now,))
+        if max_entries > 0:
+            conn.execute(
+                """
+                DELETE FROM gemini_text_cache WHERE cache_key IN (
+                    SELECT cache_key FROM gemini_text_cache
+                    ORDER BY updated_at DESC
+                    LIMIT -1 OFFSET ?
+                )
+                """,
+                (max_entries,),
+            )
+        conn.commit()
+
+    async def set_gemini_text_cache(
+        self,
+        key: str,
+        value: str,
+        ttl_seconds: float,
+        max_entries: int = 2000,
+        now: float | None = None,
+    ):
+        now = now if now is not None else time.time()
+        async with self._lock:
+            await asyncio.to_thread(self._set_gemini_text_sync, key, value, ttl_seconds, max_entries, now)
 
     def _upsert_user_sync(self, user_id: int, label: str, now: float):
         conn = self._ensure_conn_sync()

@@ -3,6 +3,8 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 
 import httpx
 
@@ -137,6 +139,128 @@ _last_gemini_ts = 0.0
 # Квота у Gemini считается отдельно на модель, поэтому cooldown тоже ведём
 # отдельно на модель: 429 на одной модели не должен блокировать остальные.
 _gemini_cooldown_until: dict[str, float] = {}
+
+# Статистика вызовов Gemini по назначениям (видна в /status): "calls" —
+# фактические HTTP-попытки к API с запуска процесса, "cache_hits" —
+# сколько normalize/route_points обслужил текстовый кэш вместо API.
+GEMINI_STATS: dict[str, dict[str, int]] = {
+    "calls": {"extract": 0, "extract_batch": 0, "normalize_place": 0, "extract_route_points": 0},
+    "cache_hits": {"normalize_place": 0, "extract_route_points": 0},
+}
+
+# Память-кэш успешных текстовых ответов; второй уровень — SQLite
+# (gemini_text_cache в storage), туда пишем только если storage передан.
+_normalize_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
+_route_points_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
+
+
+def gemini_text_cache_sizes() -> dict[str, int]:
+    return {"normalize_place": len(_normalize_cache), "extract_route_points": len(_route_points_cache)}
+
+
+def _gemini_text_cache_params() -> tuple[float, int]:
+    ttl = float(getattr(config, "GEMINI_TEXT_CACHE_TTL_HOURS", 168) or 168) * 3600
+    max_size = int(getattr(config, "GEMINI_TEXT_CACHE_MAX_SIZE", 2000) or 2000)
+    return ttl, max_size
+
+
+def _text_cache_key(purpose: str, text: str) -> str:
+    prefix = "normalize:" if purpose == "normalize_place" else "route:"
+    return prefix + " ".join((text or "").strip().lower().split())
+
+
+def _mem_text_cache_get(cache: OrderedDict, key: str) -> str | None:
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    value, expires_at = entry
+    if expires_at < time.time():
+        cache.pop(key, None)
+        return None
+    cache.move_to_end(key)
+    return value
+
+
+def _mem_text_cache_set(cache: OrderedDict, key: str, value: str) -> None:
+    ttl, max_size = _gemini_text_cache_params()
+    cache[key] = (value, time.time() + ttl)
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+async def _gemini_text_cache_get(purpose: str, key: str, cache: OrderedDict, storage=None) -> str | None:
+    value = _mem_text_cache_get(cache, key)
+    if value is not None:
+        GEMINI_STATS["cache_hits"][purpose] = GEMINI_STATS["cache_hits"].get(purpose, 0) + 1
+        return value
+    getter = getattr(storage, "get_gemini_text_cache", None) if storage is not None else None
+    if getter is not None:
+        try:
+            value = await getter(key)
+        except Exception as exc:
+            log.warning("gemini text cache get failed: %s", type(exc).__name__)
+            return None
+        if value is not None:
+            _mem_text_cache_set(cache, key, value)
+            GEMINI_STATS["cache_hits"][purpose] = GEMINI_STATS["cache_hits"].get(purpose, 0) + 1
+            return value
+    return None
+
+
+async def _gemini_text_cache_set(purpose: str, key: str, value: str, cache: OrderedDict, storage=None) -> None:
+    _mem_text_cache_set(cache, key, value)
+    setter = getattr(storage, "set_gemini_text_cache", None) if storage is not None else None
+    if setter is not None:
+        ttl, max_size = _gemini_text_cache_params()
+        try:
+            await setter(key, value, ttl, max_size)
+        except Exception as exc:
+            log.warning("gemini text cache set failed: %s", type(exc).__name__)
+
+
+def _decode_route_points_cache(cached: str) -> tuple[str, str] | None:
+    try:
+        points = json.loads(cached)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(points, list) and len(points) == 2 and all(points):
+        return str(points[0]), str(points[1])
+    return None
+
+
+# Singleflight по ключу кэша: одновременные одинаковые запросы не идут
+# пачкой в Gemini — первый выполняет запрос и кладёт результат, остальные
+# ждут на этом же ключе и забирают готовое из кэша при повторной проверке.
+_singleflight_locks: dict[str, asyncio.Lock] = {}
+_singleflight_users: dict[str, int] = {}
+
+
+@asynccontextmanager
+async def _key_lock(key: str):
+    lock = _singleflight_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _singleflight_locks[key] = lock
+    _singleflight_users[key] = _singleflight_users.get(key, 0) + 1
+    try:
+        await lock.acquire()
+    except BaseException:
+        _singleflight_users[key] -= 1
+        if _singleflight_users[key] <= 0:
+            _singleflight_users.pop(key, None)
+            if _singleflight_locks.get(key) is lock:
+                _singleflight_locks.pop(key, None)
+        raise
+    try:
+        yield
+    finally:
+        lock.release()
+        _singleflight_users[key] -= 1
+        if _singleflight_users[key] <= 0:
+            _singleflight_users.pop(key, None)
+            if _singleflight_locks.get(key) is lock:
+                _singleflight_locks.pop(key, None)
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -305,7 +429,7 @@ def _fallback_extract_local(text: str) -> list[dict]:
     return [{"place": place, "place_normalized": norm, "kind": kind, "status": status, "minutes_ago": 0}]
 
 
-async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> str | None:
+async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None, purpose: str = "extract") -> str | None:
     global _last_gemini_ts
     client = http if http is not None else _get_client()
     models = [config.GEMINI_MODEL]
@@ -342,6 +466,7 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
                     await asyncio.sleep(wait)
                 # 3.x-модели нередко думают дольше 25 c — общий timeout клиента
                 # из main.py для них тесноват, расширяем на запрос.
+                GEMINI_STATS["calls"][purpose] = GEMINI_STATS["calls"].get(purpose, 0) + 1
                 resp = await client.post(url, headers=headers, json=payload, timeout=60.0)
                 status = getattr(resp, "status_code", 200)
                 if status == 404:
@@ -392,7 +517,7 @@ async def extract(text: str, http: httpx.AsyncClient | None = None) -> list[dict
         },
     }
     try:
-        raw = await _post_gemini(payload, http=http)
+        raw = await _post_gemini(payload, http=http, purpose="extract")
         if raw:
             parsed = clean(_loads(raw))
             if parsed:
@@ -418,7 +543,7 @@ async def extract_batch(items: list[tuple[int, str]], http: httpx.AsyncClient | 
         },
     }
     try:
-        raw = await _post_gemini(payload, http=http)
+        raw = await _post_gemini(payload, http=http, purpose="extract_batch")
         if not raw:
             return {}
         parsed = _loads(raw)
@@ -437,47 +562,82 @@ async def extract_batch(items: list[tuple[int, str]], http: httpx.AsyncClient | 
         return {}
 
 
-async def normalize_place(place: str, http: httpx.AsyncClient | None = None) -> str:
-    prompt = (
-        f"Преобразуй разговорное или устаревшее название места в городе {config.CITY_NAME} в точный современный адрес "
-        f"или название улицы/площади на украинском языке для геокодера. Верни только короткую строку без кавычек и пояснений: {place}"
-    )
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": 256, "thinkingConfig": {"thinkingBudget": 0}},
-    }
-    try:
-        raw = await _post_gemini(payload, http=http)
-        return (raw or "").strip()
-    except Exception as exc:
-        log.warning("normalize_place failed: %s", type(exc).__name__)
-        return ""
+async def normalize_place(place: str, http: httpx.AsyncClient | None = None, storage=None) -> str:
+    # Успешный результат кэшируем (память + SQLite, если storage передан):
+    # одна и та же разговорная улица у следующего пользователя в Gemini
+    # уже не уходит. Пустой результат (429/сбой) не кэшируем.
+    key = _text_cache_key("normalize_place", place)
+    cached = await _gemini_text_cache_get("normalize_place", key, _normalize_cache, storage)
+    if cached is not None:
+        return cached
+    async with _key_lock(key):
+        cached = await _gemini_text_cache_get("normalize_place", key, _normalize_cache, storage)
+        if cached is not None:
+            return cached
+        prompt = (
+            f"Преобразуй разговорное или устаревшее название места в городе {config.CITY_NAME} в точный современный адрес "
+            f"или название улицы/площади на украинском языке для геокодера. Верни только короткую строку без кавычек и пояснений: {place}"
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"maxOutputTokens": 256, "thinkingConfig": {"thinkingBudget": 0}},
+        }
+        try:
+            raw = await _post_gemini(payload, http=http, purpose="normalize_place")
+            result = (raw or "").strip()
+        except Exception as exc:
+            log.warning("normalize_place failed: %s", type(exc).__name__)
+            return ""
+        if result:
+            await _gemini_text_cache_set("normalize_place", key, result, _normalize_cache, storage)
+        return result
 
 
-async def extract_route_points(text: str, http: httpx.AsyncClient | None = None) -> tuple[str, str] | None:
-    prompt = (
-        f"Извлеки из запроса пользователя по городу {config.CITY_NAME} точку отправления (origin) и точку назначения (destination). "
-        'Верни СТРОГО JSON без markdown: {"origin":"...","destination":"..."}. '
-        "Если в тексте указана только одна точка назначения или это не маршрут, верни пустые строки."
-    )
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:400]}"}]}],
-        "generationConfig": {
-            "maxOutputTokens": 256,
-            "responseMimeType": "application/json",
-            "responseSchema": ROUTE_POINTS_SCHEMA,
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }
-    try:
-        raw = await _post_gemini(payload, http=http)
-        if not raw:
+async def extract_route_points(text: str, http: httpx.AsyncClient | None = None, storage=None) -> tuple[str, str] | None:
+    # Аналогично normalize_place: успешный разбор фразы кэшируем,
+    # неуспешный (None) — нет, чтобы временный сбой не зацементировался.
+    key = _text_cache_key("extract_route_points", text)
+    cached = await _gemini_text_cache_get("extract_route_points", key, _route_points_cache, storage)
+    if cached is not None:
+        decoded = _decode_route_points_cache(cached)
+        if decoded is not None:
+            return decoded
+    async with _key_lock(key):
+        cached = await _gemini_text_cache_get("extract_route_points", key, _route_points_cache, storage)
+        if cached is not None:
+            decoded = _decode_route_points_cache(cached)
+            if decoded is not None:
+                return decoded
+        prompt = (
+            f"Извлеки из запроса пользователя по городу {config.CITY_NAME} точку отправления (origin) и точку назначения (destination). "
+            'Верни СТРОГО JSON без markdown: {"origin":"...","destination":"..."}. '
+            "Если в тексте указана только одна точка назначения или это не маршрут, верни пустые строки."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:400]}"}]}],
+            "generationConfig": {
+                "maxOutputTokens": 256,
+                "responseMimeType": "application/json",
+                "responseSchema": ROUTE_POINTS_SCHEMA,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        try:
+            raw = await _post_gemini(payload, http=http, purpose="extract_route_points")
+            if not raw:
+                return None
+            parsed = _loads(raw)
+            origin = str(parsed.get("origin") or "").strip()
+            dest = str(parsed.get("destination") or "").strip()
+            if origin and dest:
+                await _gemini_text_cache_set(
+                    "extract_route_points",
+                    key,
+                    json.dumps([origin, dest], ensure_ascii=False),
+                    _route_points_cache,
+                    storage,
+                )
+                return origin, dest
+        except Exception:
             return None
-        parsed = _loads(raw)
-        origin = str(parsed.get("origin") or "").strip()
-        dest = str(parsed.get("destination") or "").strip()
-        if origin and dest:
-            return origin, dest
-    except Exception:
         return None
-    return None

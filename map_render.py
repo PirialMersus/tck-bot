@@ -312,6 +312,12 @@ def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int], m
     return not (a[2] + margin <= b[0] or b[2] + margin <= a[0] or a[3] + margin <= b[1] or b[3] + margin <= a[1])
 
 
+def _overlap_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return max(0, w) * max(0, h) if w > 0 and h > 0 else 0
+
+
 def _place_pill_label(
     draw: ImageDraw.ImageDraw,
     anchor_x: float,
@@ -321,7 +327,18 @@ def _place_pill_label(
     bg_color,
     occupied: list[tuple[int, int, int, int]],
     bottom_margin: int = 96,
-):
+    allow_overlap: bool = False,
+) -> bool:
+    """Нарисовать плашку с подписью около точки; вернуть, удалось ли.
+
+    Кандидаты — ближние позиции вокруг точки плюс кольца на большем
+    расстоянии: в плотной застройке меток плашка может лечь далеко,
+    тогда её связывает с точкой лидер-линия. Выбирается позиция с
+    минимальным суммарным перекрытием занятых боксов (при равенстве —
+    ближайшая). При allow_overlap плашка рисуется в любом случае
+    (подписи обзорной карты нужны у всех меток), иначе при любом
+    перекрытии подпись молча пропускается, как раньше.
+    """
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
@@ -339,23 +356,46 @@ def _place_pill_label(
         (anchor_x + 21, anchor_y - 21 - bh),
         (anchor_x - 21 - bw, anchor_y - 21 - bh),
     ]
+    for dist in (72, 112, 158, 210, 268):
+        for angle_deg in (0, 45, 90, 135, 180, 225, 270, 315):
+            rad = math.radians(angle_deg)
+            candidates.append(
+                (
+                    anchor_x + dist * math.cos(rad) - bw / 2,
+                    anchor_y + dist * math.sin(rad) - bh / 2,
+                )
+            )
 
     chosen_box = None
+    chosen_overlap = 0
+    best_score = None
     for cx, cy in candidates:
         x1 = max(14, min(MAP_WIDTH - bw - 14, int(round(cx))))
         y1 = max(112, min(MAP_HEIGHT - bh - bottom_margin, int(round(cy))))
         rect = (x1, y1, x1 + bw, y1 + bh)
-        if all(not _boxes_overlap(rect, occ) for occ in occupied):
+        overlap = sum(_overlap_area(rect, occ) for occ in occupied)
+        center_dist = math.hypot(x1 + bw / 2 - anchor_x, y1 + bh / 2 - anchor_y)
+        score = overlap * 10.0 + center_dist
+        if best_score is None or score < best_score:
+            best_score = score
             chosen_box = rect
-            break
+            chosen_overlap = overlap
 
-    if chosen_box is None:
-        return
+    if chosen_box is None or (chosen_overlap > 0 and not allow_overlap):
+        return False
 
     occupied.append(chosen_box)
     x1, y1, x2, y2 = chosen_box
+    gap_x = max(x1 - anchor_x, 0, anchor_x - x2)
+    gap_y = max(y1 - anchor_y, 0, anchor_y - y2)
+    if math.hypot(gap_x, gap_y) > 34:
+        near_x = min(max(anchor_x, x1), x2)
+        near_y = min(max(anchor_y, y1), y2)
+        draw.line([(anchor_x, anchor_y), (near_x, near_y)], fill=(255, 255, 255, 190), width=4)
+        draw.line([(anchor_x, anchor_y), (near_x, near_y)], fill=(15, 23, 42, 170), width=2)
     draw.rounded_rectangle((x1, y1, x2, y2), radius=8, fill=bg_color, outline=(255, 255, 255, 235), width=2)
     draw.text((x1 + pad_x - bbox[0], y1 + pad_y - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
+    return True
 
 
 def _draw_endpoint_marker(draw: ImageDraw.ImageDraw, x: float, y: float, letter: str, fill_color, font):
@@ -509,13 +549,24 @@ def _draw_hud(overlay: Image.Image, result, visible_events: list):
     _draw_hud_chrome(draw, status_title, detail, accent, legend_items)
 
 
-def _draw_events_hud(overlay: Image.Image, events: list, visible_events: list):
-    draw = ImageDraw.Draw(overlay)
+def _events_hud_detail(events: list, visible_count: int, now: float | None = None) -> str:
+    # Порядок важен: сначала всего и разбивка по типам, потом сколько
+    # попало на карту, и только в конце — сколько из всех свежих.
+    # Прежний вид «Показано X из Y • Свежих…» читался как «все показанное
+    # свежее», хотя свежесть <15м — лишь подмножество всех активных.
+    cur = now if now is not None else time.time()
     tck_count = sum(1 for e in events if e.kind != "checkpoint")
     cp_count = sum(1 for e in events if e.kind == "checkpoint")
-    now = time.time()
-    fresh_count = sum(1 for e in events if (now - e.ts) <= 15 * 60)
-    detail = f"Показано {len(visible_events)} из {len(events)} • Свежих (<15м): {fresh_count} • ТЦК: {tck_count} • БП: {cp_count}"
+    fresh_count = sum(1 for e in events if (cur - e.ts) <= 15 * 60)
+    return (
+        f"Активных всего: {len(events)} (ТЦК: {tck_count}, БП: {cp_count})"
+        f" • на карте: {visible_count} • из них свежих (<15 мин): {fresh_count}"
+    )
+
+
+def _draw_events_hud(overlay: Image.Image, events: list, visible_events: list):
+    draw = ImageDraw.Draw(overlay)
+    detail = _events_hud_detail(events, len(visible_events))
     _draw_hud_chrome(draw, "АКТИВНЫЕ ОТМЕТКИ НА КАРТЕ", detail, (59, 130, 246, 255), _event_legend_items())
 
 
@@ -565,8 +616,9 @@ def _draw_event_markers_and_labels(
     symbol_font,
     label_font,
     now: float,
-    label_limit: int = 12,
+    label_limit: int | None = 12,
     numbered: bool = False,
+    show_age: bool = True,
 ):
     for _, ex, ey in visible_events:
         occupied.append((int(ex - 20), int(ey - 20), int(ex + 20), int(ey + 20)))
@@ -574,15 +626,29 @@ def _draw_event_markers_and_labels(
         scale, is_fresh = _freshness_scale(ev.ts, now)
         code_override = str(idx) if numbered and idx <= 99 else None
         _draw_event_marker(markers_draw, ex, ey, ev.kind, symbol_font, code_override=code_override, alpha_scale=scale, is_fresh=is_fresh)
-    for idx, (ev, ex, ey) in enumerate(visible_events[:label_limit], start=1):
+    selected = visible_events if label_limit is None else visible_events[:label_limit]
+    # Самые «зажатые» метки (вокруг много соседей) размечаем первыми,
+    # пока вокруг них ещё есть свободные места.
+    label_order = []
+    for idx, (ev, ex, ey) in enumerate(selected, start=1):
+        neighbors = sum(
+            1
+            for _ev2, ex2, ey2 in visible_events
+            if (ex2, ey2) != (ex, ey) and math.hypot(ex2 - ex, ey2 - ey) < 140
+        )
+        label_order.append((-neighbors, idx, ev, ex, ey))
+    label_order.sort(key=lambda item: (item[0], item[1]))
+
+    for _neg_neighbors, idx, ev, ex, ey in label_order:
         scale, _ = _freshness_scale(ev.ts, now)
         tag = "БП" if ev.kind == "checkpoint" else ("Патр." if ev.kind == "patrol" else "ТЦК")
         base_rgb, _, _ = _event_palette(ev.kind)
         bg = _scale_alpha((*base_rgb, 232), max(0.72, scale), min_alpha=165)
         conf_suffix = f" ×{ev.confirmations}" if getattr(ev, "confirmations", 1) > 1 else ""
+        age_part = f" ({_age_label(ev.ts, now)}{conf_suffix})" if show_age else conf_suffix
         prefix = f"{idx}. " if numbered else f"{tag}: "
-        text = f"{prefix}{_short_place(ev.place)} ({_age_label(ev.ts, now)}{conf_suffix})"
-        _place_pill_label(markers_draw, ex, ey, text, label_font, bg, occupied)
+        text = f"{prefix}{_short_place(ev.place)}{age_part}"
+        _place_pill_label(markers_draw, ex, ey, text, label_font, bg, occupied, allow_overlap=True)
 
 
 def _encode_jpeg(base: Image.Image, overlay: Image.Image) -> bytes:
@@ -729,7 +795,7 @@ def _compose_events_map_sync(
     markers_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
     markers_draw = ImageDraw.Draw(markers_layer)
     symbol_font = _load_font(16, bold=True)
-    label_font = _load_font(15, bold=True)
+    label_font = _load_font(19, bold=True)
     _draw_event_markers_and_labels(
         markers_draw,
         visible_events,
@@ -737,8 +803,9 @@ def _compose_events_map_sync(
         symbol_font,
         label_font,
         now,
-        label_limit=24,
+        label_limit=None,
         numbered=True,
+        show_age=False,
     )
 
     _draw_events_hud(markers_layer, all_events, [ev for ev, _, _ in visible_events])

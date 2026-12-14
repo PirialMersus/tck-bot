@@ -27,7 +27,7 @@ from aiogram.types import (
 )
 
 import config
-from extract import extract_route_points, normalize_place
+from extract import GEMINI_STATS, extract_route_points, gemini_text_cache_sizes, normalize_place
 from geo import (
     CACHE_STATS,
     PROVIDER_STATS,
@@ -751,7 +751,7 @@ async def _resolve(http, place: str, cache, storage=None, user_id: int | None = 
     pos, err1 = await geocode_detailed(http, place, cache, storage=storage)
     if pos:
         return pos, short_place_label(pos[2], fallback=place)
-    normalized = await normalize_place(place, http=http)
+    normalized = await normalize_place(place, http=http, storage=storage)
     if normalized and normalized != place:
         pos, err2 = await geocode_detailed(http, normalized, cache, storage=storage)
         if pos:
@@ -1213,7 +1213,7 @@ async def _send_events_overview(
     cp_count = sum(1 for e in items if e.kind == "checkpoint")
     fresh_count = sum(1 for e in items if (now - e.ts) <= 15 * 60)
     summary = (
-        f"🗺 Карта активных отметок: всего {len(items)} (ТЦК: {tck_count}, БП: {cp_count}, свежих <15м: {fresh_count})"
+        f"🗺 Карта активных отметок: всего {len(items)} (ТЦК: {tck_count}, БП: {cp_count}; из них свежих <15м: {fresh_count})"
     )
     if status_line:
         summary += f"\n{status_line}"
@@ -1742,6 +1742,16 @@ async def on_status(
         f"• {name}: ok={vals['ok']}, err={vals['err']}, 429={vals['rate_limit']}"
         for name, vals in PROVIDER_STATS.items()
     ]
+    g_calls = GEMINI_STATS.get("calls", {})
+    g_hits = GEMINI_STATS.get("cache_hits", {})
+    g_sizes = gemini_text_cache_sizes()
+    gemini_lines = [
+        f"• Чат (extract / extract_batch): {g_calls.get('extract', 0)} / {g_calls.get('extract_batch', 0)}",
+        f"• Адреса (normalize_place / extract_route_points): {g_calls.get('normalize_place', 0)} / {g_calls.get('extract_route_points', 0)}",
+        f"• Текстовый кэш: hits normalize={g_hits.get('normalize_place', 0)}, route_points={g_hits.get('extract_route_points', 0)}; "
+        f"записей в памяти normalize={g_sizes.get('normalize_place', 0)}, route_points={g_sizes.get('extract_route_points', 0)}",
+        f"• Всего попыток к API: {sum(g_calls.values())}",
+    ]
     report = (
         "📊 <b>Статус системы</b>\n"
         f"• Telethon: {tg_state}\n"
@@ -1752,6 +1762,8 @@ async def on_status(
         f"• Кэш геокодера: {cache_len} (hits={CACHE_STATS['hits']}, misses={CACHE_STATS['misses']}, neg={CACHE_STATS['negative_hits']})\n\n"
         "<b>Провайдеры геокодера:</b>\n"
         + "\n".join(provider_lines)
+        + "\n\n<b>Gemini (счётчики с запуска процесса):</b>\n"
+        + "\n".join(gemini_lines)
     )
     await _safe_answer(
         message,
@@ -1986,7 +1998,7 @@ async def on_text(
     text = message.text.strip()
     parsed = parse_route_parts(text)
     if parsed is None and not saved_origin:
-        parsed = await extract_route_points(text, http=http)
+        parsed = await extract_route_points(text, http=http, storage=storage)
 
     if parsed is not None:
         o, o_info = await _resolve(http, parsed[0], cache, storage=storage, user_id=user_id, user_places=user_places)

@@ -366,6 +366,10 @@ def test_store_and_sqlite():
             assert users[0]["home_label"] == "Преображенська 24"
             await db.save_support_target(555, 101)
             assert await db.get_support_target(555) == 101
+            await db.set_gemini_text_cache("normalize:преображенка 24", "вул. Преображенська, 24", ttl_seconds=3600, max_entries=10)
+            assert await db.get_gemini_text_cache("normalize:преображенка 24") == "вул. Преображенська, 24"
+            assert await db.get_gemini_text_cache("normalize:нет такого") is None
+            assert await db.get_gemini_text_cache("normalize:преображенка 24", now=now + 7200) is None
             await db.delete_user(101)
             assert await db.load_users() == []
         finally:
@@ -452,22 +456,101 @@ def test_extract_all():
         batch_res = asyncio.run(extract.extract_batch([(0, "Сегедская бусик"), (1, "просто текст")]))
         assert 0 in batch_res and len(batch_res[0]) == 1 and batch_res[1] == []
 
-        extract._get_client = lambda: FakeClient([FakeResp("вул. Преображенська, 24")])
+        extract._normalize_cache.clear()
+        extract._route_points_cache.clear()
+        for _vals in extract.GEMINI_STATS.values():
+            for _k in _vals:
+                _vals[_k] = 0
+
+        c_norm = FakeClient([FakeResp("вул. Преображенська, 24")])
+        extract._get_client = lambda: c_norm
         assert asyncio.run(extract.normalize_place("преображенка 24")) == "вул. Преображенська, 24"
+        # Повтор той же улицы (другой регистр/пробелы) — из кэша, без нового запроса.
+        assert asyncio.run(extract.normalize_place("  ПРЕОБРАЖЕНКА   24 ")) == "вул. Преображенська, 24"
+        assert len(c_norm.calls) == 1
+        assert extract.GEMINI_STATS["calls"]["normalize_place"] == 1
+        assert extract.GEMINI_STATS["cache_hits"]["normalize_place"] == 1
 
-        extract._get_client = lambda: FakeClient([FakeResp('{"origin":"Преображенська, 24","destination":"Парк Шевченка"}')])
+        c_route = FakeClient([FakeResp('{"origin":"Преображенська, 24","destination":"Парк Шевченка"}')])
+        extract._get_client = lambda: c_route
         assert asyncio.run(extract.extract_route_points("от центра к парку")) == ("Преображенська, 24", "Парк Шевченка")
+        assert asyncio.run(extract.extract_route_points("ОТ ЦЕНТРА К ПАРКУ")) == ("Преображенська, 24", "Парк Шевченка")
+        assert len(c_route.calls) == 1
+        assert extract.GEMINI_STATS["calls"]["extract_route_points"] == 1
+        assert extract.GEMINI_STATS["cache_hits"]["extract_route_points"] == 1
 
-        extract._get_client = lambda: FakeClient([FakeResp("", fail=True)])
+        # Одновременные одинаковые запросы не плодят дубли в Gemini:
+        # второй ждёт первый на singleflight-ключе и берёт результат из кэша.
+        async def check_singleflight():
+            extract._normalize_cache.clear()
+
+            class SlowClient(FakeClient):
+                async def post(self, url, headers=None, params=None, json=None, **kwargs):
+                    self.calls.append((url, headers))
+                    await orig_sleep(0.05)
+                    return FakeResp("вул. Фонтанська, 1")
+
+            c_slow = SlowClient([FakeResp("unused")])
+            extract._get_client = lambda: c_slow
+            results = await asyncio.gather(
+                extract.normalize_place("фонтанка 1"),
+                extract.normalize_place("Фонтанка 1"),
+            )
+            assert results == ["вул. Фонтанська, 1", "вул. Фонтанська, 1"]
+            assert len(c_slow.calls) == 1
+            assert not extract._singleflight_locks and not extract._singleflight_users
+
+        asyncio.run(check_singleflight())
+
+        # Второй уровень кэша — SQLite: значение подхватывается оттуда
+        # и заполняет память, запрос в Gemini не уходит вообще.
+        async def check_storage_text_cache():
+            from storage import SQLiteStorage
+
+            db = SQLiteStorage(":memory:")
+            await db.init()
+            try:
+                await db.set_gemini_text_cache(
+                    extract._text_cache_key("normalize_place", "дерибасовская"),
+                    "вул. Дерибасівська (из SQLite)",
+                    ttl_seconds=3600,
+                    max_entries=10,
+                )
+                extract._normalize_cache.clear()
+                c_cached = FakeClient([FakeResp("совсем другой адрес")])
+                extract._get_client = lambda: c_cached
+                assert await extract.normalize_place("Дерибасовская", storage=db) == "вул. Дерибасівська (из SQLite)"
+                assert c_cached.calls == []
+                assert await extract.normalize_place("  ДЕРИБАСОВСКАЯ ") == "вул. Дерибасівська (из SQLite)"
+                assert c_cached.calls == []
+            finally:
+                await db.close()
+
+        asyncio.run(check_storage_text_cache())
+
+        c_fail = FakeClient([FakeResp("", fail=True)])
+        extract._get_client = lambda: c_fail
         # Gemini упал — теперь срабатывает локальный fallback, а не пустой результат.
         fb = asyncio.run(extract.extract("Бусик на Привозе"))
         assert len(fb) == 1 and "ривоз" in fb[0]["place_normalized"]
+        assert extract.GEMINI_STATS["calls"]["extract"] >= 1
         assert asyncio.run(extract.normalize_place("тест")) == ""
         assert asyncio.run(extract.extract_route_points("тест")) is None
+        # Неудачи не кэшируем: следующий такой же запрос снова дёргает API.
+        calls_before = len(c_fail.calls)
+        assert asyncio.run(extract.normalize_place("тест")) == ""
+        assert len(c_fail.calls) > calls_before
     finally:
         asyncio.sleep = orig_sleep
         extract._get_client = orig_client
         extract.config.GEMINI_API_KEY = orig_gemini_key
+        extract._normalize_cache.clear()
+        extract._route_points_cache.clear()
+        extract._singleflight_locks.clear()
+        extract._singleflight_users.clear()
+        for _vals in extract.GEMINI_STATS.values():
+            for _k in _vals:
+                _vals[_k] = 0
 
 
 def test_parse_route_parts():
@@ -609,6 +692,50 @@ def test_map_render():
         assert ev_img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
         assert asyncio.run(map_render.render_events_map(object(), [], 350)) is None
         assert asyncio.run(map_render.render_events_map(None, events, 350)) is None
+
+        # Шапка обзорной карты: сначала всего и по типам, потом «на карте»,
+        # в конце — сколько из всех свежих (не наоборот, иначе читается
+        # как будто все показанное свежее).
+        hud_events = [
+            Event(now - 60, 46.48, 30.72, "вулиця А", "van"),
+            Event(now - 1800, 46.49, 30.73, "вулиця Б", "patrol"),
+            Event(now - 3000, 46.50, 30.74, "вулиця В", "checkpoint"),
+        ]
+        hud_detail = map_render._events_hud_detail(hud_events, 2, now=now)
+        assert hud_detail.startswith("Активных всего: 3 (ТЦК: 2, БП: 1)")
+        assert "на карте: 2" in hud_detail and "из них свежих (<15 мин): 1" in hud_detail
+        assert hud_detail.index("Активных всего") < hud_detail.index("на карте") < hud_detail.index("из них свежих")
+
+        # Плашка при полном перекрытии: без allow_overlap пропускается,
+        # с ним — рисуется в любом случае (подписи нужны у всех меток).
+        from PIL import ImageDraw as _ImageDraw
+
+        _img = Image.new("RGBA", (map_render.MAP_WIDTH, map_render.MAP_HEIGHT), (255, 255, 255, 255))
+        _draw = _ImageDraw.Draw(_img)
+        _full_cover = [(0, 0, map_render.MAP_WIDTH, map_render.MAP_HEIGHT)]
+        assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover)) is False
+        assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover), allow_overlap=True) is True
+
+        # Плотная сетка меток: подпись отрисована у каждой (occupied =
+        # боксы меток + боксы плашек), а не у первых нескольких, как раньше.
+        _cluster = [
+            (Event(now - 300, 46.48, 30.72, f"вулиця Тестова {i}", "checkpoint" if i % 3 == 0 else "van"), 300 + (i % 5) * 95, 250 + (i // 5) * 95)
+            for i in range(25)
+        ]
+        _overlay = Image.new("RGBA", (map_render.MAP_WIDTH, map_render.MAP_HEIGHT), (0, 0, 0, 0))
+        _occupied: list = []
+        map_render._draw_event_markers_and_labels(
+            _ImageDraw.Draw(_overlay),
+            _cluster,
+            _occupied,
+            map_render._load_font(16, bold=True),
+            map_render._load_font(19, bold=True),
+            now,
+            label_limit=None,
+            numbered=True,
+            show_age=False,
+        )
+        assert len(_occupied) == 2 * len(_cluster)
 
         overview_pool = [
             Event(now - 60, 46.4825, 30.7233, "Одеса", "checkpoint"),
@@ -1133,10 +1260,10 @@ def test_bot_commands_and_modes():
                 return (46.4750, 30.7520, "Парк Шевченка"), ""
             return None, "Nominatim: HTTP 429; Photon: пусто"
 
-        async def fake_normalize(place, http=None):
+        async def fake_normalize(place, http=None, storage=None):
             return "Shevchenko Park" if "сквер" in place.lower() else ""
 
-        async def fake_extract_pts(text, http=None):
+        async def fake_extract_pts(text, http=None, storage=None):
             if "свободный запрос" in text:
                 return ("Преображенская, 24", "Парк Шевченко")
             return None
@@ -1548,6 +1675,8 @@ def test_bot_ui_and_menu():
         assert any("Оповещения по маршруту" in t for t in texts)
         assert any("Эта кнопка доступна только администратору." in t for t in texts)
         assert any("Статус системы" in t for t in texts)
+        assert any("Gemini" in t and "extract_batch" in t and "normalize_place" in t for t in texts)
+        assert any("из них свежих <15м" in t for t in texts)
         assert any("Отметка добавлена" in t for t in texts)
         assert any("Удалено отметок рядом с точкой: 1" in t for t in texts)
         assert any("радиус 500м" in t for t in texts)

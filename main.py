@@ -133,7 +133,7 @@ async def _resolve_web_point(raw_point, http, cache, storage) -> tuple[float, fl
         pos, _ = await geocode_detailed(http, text, cache, storage=storage)
         if pos:
             return pos[0], pos[1]
-        norm = await normalize_place(text, http=http)
+        norm = await normalize_place(text, http=http, storage=storage)
         if norm and norm != text:
             pos, _ = await geocode_detailed(http, norm, cache, storage=storage)
             if pos:
