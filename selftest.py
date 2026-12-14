@@ -844,6 +844,89 @@ def test_chat_cursor_storage():
     asyncio.run(run())
 
 
+def test_telegram_snapshot_store():
+    class FakeSnapMsg:
+        def __init__(self, msg_id, text):
+            self.id = msg_id
+            self.raw_text = text
+            self.text = text
+
+    class FakeSnapTg:
+        def __init__(self):
+            self.messages = []
+            self.deleted = []
+            self._next_id = 100
+
+        async def iter_messages(self, entity, limit=60):
+            for msg in reversed(self.messages):
+                yield msg
+
+        async def send_message(self, entity, text):
+            self._next_id += 1
+            msg = FakeSnapMsg(self._next_id, text)
+            self.messages.append(msg)
+            return msg
+
+        async def delete_messages(self, entity, ids):
+            self.deleted.extend(ids)
+            self.messages = [m for m in self.messages if m.id not in set(ids)]
+
+    def make_payload(events_count, saved_at):
+        return {
+            "v": 1,
+            "saved_at": saved_at,
+            "events": [
+                {
+                    "ts": 1700000000.0 + i,
+                    "lat": 46.48,
+                    "lon": 30.72,
+                    "place": f"вулиця Довга Назва Номер {i}, Одеса",
+                    "kind": "van",
+                    "confirmations": 1,
+                }
+                for i in range(events_count)
+            ],
+            "cursors": {"-100123": 4242},
+        }
+
+    async def run():
+        tg = FakeSnapTg()
+        store1 = main.TelegramSnapshotStore(tg, chunk_size=200)
+        payload = make_payload(30, 1700000100)
+        assert await store1.save(payload) is True
+        parts_first = len(tg.messages)
+        assert parts_first > 1  # payload не влез в одно сообщение — нарезался
+
+        # Тот же payload второй раз — no-op по хэшу, сообщений не плодим.
+        assert await store1.save(payload) is False
+        assert len(tg.messages) == parts_first
+
+        # «Рестарт»: новый инстанс читает тот же Telegram и собирает payload.
+        store2 = main.TelegramSnapshotStore(tg, chunk_size=200)
+        loaded = await store2.load()
+        assert loaded is not None
+        assert loaded["events"] == payload["events"]
+        assert loaded["cursors"] == payload["cursors"]
+
+        # Повреждённая часть свежего снепшота — load возвращает None
+        # (warmup тогда восстановит из истории), а не мусор.
+        tg.messages[-1].raw_text = "битая часть"
+        tg.messages[-1].text = "битая часть"
+        store3 = main.TelegramSnapshotStore(tg, chunk_size=200)
+        assert await store3.load() is None
+
+        # Новый снапшот поверх: старый набор удалён, остался только новый.
+        payload2 = make_payload(5, 1700000200)
+        assert await store1.save(payload2, force=True) is True
+        assert tg.deleted  # старые части приказали удалить
+        assert all(m.raw_text.startswith("TCKBOTSNAP:v1:1700000200:") for m in tg.messages)
+        store4 = main.TelegramSnapshotStore(tg, chunk_size=200)
+        loaded2 = await store4.load()
+        assert loaded2 is not None and len(loaded2["events"]) == 5
+
+    asyncio.run(run())
+
+
 def test_webapp_auth_and_api():
     token = webapp_auth.sign_map_token(2002, "secret-token", ttl_seconds=600, now=1000)
     assert webapp_auth.verify_map_token(token, "secret-token", now=1100) == 2002

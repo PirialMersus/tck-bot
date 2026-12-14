@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -613,6 +614,107 @@ async def process_group_message(
     return added_events
 
 
+class TelegramSnapshotStore:
+    """Снепшот состояния (активные отметки + курсоры чатов) в «Избранном»
+    того же Telegram-аккаунта. На бесплатном Render локальная БД умирает
+    при деплое, а Telegram переживает всё: после рестарта восстанавливаем
+    store из снепшота и не гоняем историю в Gemini заново."""
+
+    MARKER = "TCKBOTSNAP"
+    PREFIX = "TCKBOTSNAP:v1:"
+
+    def __init__(self, tg, chunk_size: int = 3000, min_save_interval: float = 300.0):
+        self.tg = tg
+        self.chunk_size = chunk_size
+        self.min_save_interval = min_save_interval
+        self._msg_ids: list[int] = []
+        self._last_hash = ""
+        self._last_save_ts = 0.0
+
+    @classmethod
+    def _make_parts(cls, payload_json: str, snap_id: int, chunk_size: int) -> list[str]:
+        chunks = [payload_json[i : i + chunk_size] for i in range(0, len(payload_json), chunk_size)] or [""]
+        total = len(chunks)
+        return [f"{cls.PREFIX}{snap_id}:{i + 1}/{total}:{chunk}" for i, chunk in enumerate(chunks)]
+
+    @classmethod
+    def _parse_part(cls, text: str):
+        if not text or not text.startswith(cls.PREFIX):
+            return None
+        try:
+            body_snap, rest = text[len(cls.PREFIX) :].split(":", 1)
+            idx_s, chunk = rest.split(":", 1)
+            idx_part, total_part = idx_s.split("/", 1)
+            return int(body_snap), int(idx_part), int(total_part), chunk
+        except (ValueError, IndexError):
+            return None
+
+    async def _iter_own_parts(self) -> list[tuple[int, int, int, int, str]]:
+        parts: list[tuple[int, int, int, int, str]] = []
+        try:
+            async for msg in self.tg.iter_messages("me", limit=60):
+                text = getattr(msg, "raw_text", None) or getattr(msg, "text", None) or ""
+                parsed = self._parse_part(text)
+                if parsed is not None:
+                    parts.append((getattr(msg, "id", 0),) + parsed)
+        except Exception as exc:
+            log.warning("snapshot iter failed: %s", type(exc).__name__)
+        return parts
+
+    async def load(self) -> dict | None:
+        parts = await self._iter_own_parts()
+        by_snap: dict[int, dict] = {}
+        for msg_id, snap_id, idx, total, chunk in parts:
+            entry = by_snap.setdefault(snap_id, {"total": total, "chunks": {}, "ids": {}})
+            entry["chunks"][idx] = chunk
+            entry["ids"][idx] = msg_id
+        for snap_id in sorted(by_snap, reverse=True):
+            entry = by_snap[snap_id]
+            total = entry["total"]
+            if len(entry["chunks"]) == total and all(i in entry["chunks"] for i in range(1, total + 1)):
+                raw = "".join(entry["chunks"][i] for i in range(1, total + 1))
+                try:
+                    payload = json.loads(raw)
+                except Exception:
+                    continue
+                self._msg_ids = [entry["ids"][i] for i in range(1, total + 1)]
+                log.info("снапшот загружен из Telegram: snap_id=%s, частей=%d", snap_id, total)
+                return payload
+        return None
+
+    async def save(self, payload: dict, force: bool = False) -> bool:
+        core = {"events": payload.get("events") or [], "cursors": payload.get("cursors") or {}}
+        core_hash = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        if core_hash == self._last_hash and not force:
+            return False
+        now_mono = time.monotonic()
+        if not force and now_mono - self._last_save_ts < self.min_save_interval:
+            return False
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        snap_id = int(payload.get("saved_at") or time.time())
+        texts = self._make_parts(payload_json, snap_id, self.chunk_size)
+        new_ids: list[int] = []
+        try:
+            for text in texts:
+                sent = await self.tg.send_message("me", text)
+                mid = getattr(sent, "id", None)
+                if mid:
+                    new_ids.append(int(mid))
+        except Exception as exc:
+            log.warning("snapshot save failed: %s", type(exc).__name__)
+            return False
+        if self._msg_ids:
+            try:
+                await self.tg.delete_messages("me", self._msg_ids)
+            except Exception as exc:
+                log.warning("snapshot cleanup failed: %s", type(exc).__name__)
+        self._msg_ids = new_ids
+        self._last_hash = core_hash
+        self._last_save_ts = now_mono
+        log.info("снапшот сохранён в Telegram: частей=%d, отметок=%d", len(texts), len(core["events"]))
+        return True
+
+
 class PendingGroupMessages:
     """Буфер живых сообщений чата: раз в GROUP_FLUSH_SECONDS (или по
     достижении GROUP_FLUSH_BATCH_SIZE) отдаём их в Gemini одним батчем."""
@@ -908,11 +1010,45 @@ async def main():
     # построение маршрута, /status), чтобы показывать свежие данные.
     store.flush_pending = flush_pending_on_demand
 
+    snapshot_store = TelegramSnapshotStore(tg)
+
+    async def collect_snapshot_payload() -> dict:
+        cursors: dict = {}
+        for gid in config.GROUPS:
+            try:
+                cursors[gid] = await storage.get_cursor(gid)
+            except Exception:
+                pass
+        return {
+            "v": 1,
+            "saved_at": int(time.time()),
+            "events": [
+                {
+                    "ts": e.ts,
+                    "lat": e.lat,
+                    "lon": e.lon,
+                    "place": e.place,
+                    "kind": e.kind,
+                    "confirmations": e.confirmations,
+                }
+                for e in store.active()
+            ],
+            "cursors": cursors,
+        }
+
+    async def maybe_save_snapshot(force: bool = False) -> bool:
+        try:
+            return await snapshot_store.save(await collect_snapshot_payload(), force=force)
+        except Exception as exc:
+            log.warning("snapshot collect/save failed: %s", type(exc).__name__)
+            return False
+
     async def pending_flush_loop():
         while True:
             await asyncio.sleep(1.0)
             if pending_messages.due():
                 await flush_pending_now()
+                await maybe_save_snapshot()
 
     runner = None
     warmup_task = None
@@ -925,6 +1061,43 @@ async def main():
             raise SystemExit("Сессия Telegram недействительна. Создай новую: python make_session.py")
         runtime_stats["telethon_connected"] = True
         await tg.get_dialogs()
+
+        # Восстановление после деплоя: снепшот из «Избранного» переживает
+        # эфемерный диск. Курсор кладём в storage, чтобы warmup ниже не
+        # гонял в Gemini уже обработанные сообщения.
+        try:
+            snap = await snapshot_store.load()
+        except Exception as exc:
+            log.warning("snapshot load failed: %s", type(exc).__name__)
+            snap = None
+        if snap is not None:
+            try:
+                snap_events = [
+                    Event(
+                        float(e["ts"]),
+                        float(e["lat"]),
+                        float(e["lon"]),
+                        str(e.get("place") or ""),
+                        str(e.get("kind") or "van"),
+                        int(e.get("confirmations") or 1),
+                    )
+                    for e in (snap.get("events") or [])
+                    if isinstance(e, dict) and "ts" in e and "lat" in e and "lon" in e
+                ]
+                restored = store.load_events(snap_events) if snap_events else 0
+                snap_cursors = {
+                    int(k): int(v) for k, v in (snap.get("cursors") or {}).items() if str(k).lstrip("-").isdigit()
+                }
+                if snap_cursors:
+                    await storage.set_cursors(snap_cursors)
+                log.info(
+                    "восстановлено из Telegram-снепшота: отметок в БД=%d, в store=%d, курсоров=%d",
+                    len(snap_events),
+                    restored,
+                    len(snap_cursors),
+                )
+            except Exception as exc:
+                log.warning("snapshot apply failed: %s", type(exc).__name__)
 
         async def on_new_message(ev):
             runtime_stats["last_group_msg_ts"] = time.time()
@@ -999,8 +1172,9 @@ async def main():
             flush_pending=flush_pending_on_demand,
         )
         pending_flush_task = asyncio.create_task(pending_flush_loop())
-        warmup_task = asyncio.create_task(
-            warmup_history(
+
+        async def warmup_then_snapshot():
+            await warmup_history(
                 tg,
                 config.GROUPS,
                 max(config.TTL_MINUTES, config.CHECKPOINT_TTL_MINUTES),
@@ -1013,7 +1187,9 @@ async def main():
                 runtime_stats=runtime_stats,
                 limit_per_group=config.WARMUP_LIMIT_PER_GROUP,
             )
-        )
+            await maybe_save_snapshot(force=True)
+
+        warmup_task = asyncio.create_task(warmup_then_snapshot())
 
         async def watch_telethon_status():
             while True:
@@ -1027,6 +1203,10 @@ async def main():
         for task in (warmup_task, pending_flush_task, telethon_watchdog_task):
             if task is not None and not task.done():
                 task.cancel()
+        try:
+            await asyncio.wait_for(maybe_save_snapshot(force=True), timeout=10)
+        except Exception:
+            pass
         if runner is not None:
             await runner.cleanup()
         if tg.is_connected():
