@@ -1017,6 +1017,9 @@ def test_webapp_auth_and_api():
                 assert r_map_ok.status == 200
                 html_text = await r_map_ok.text()
                 assert "/assets/leaflet.js" in html_text and "Дерибасівська" in html_text
+                # Подписи отметок при приближении (zoom >= 15) и фикс правого нижнего угла.
+                assert "bindTooltip" in html_text and "labels-visible" in html_text and "ev-label" in html_text
+                assert ".leaflet-bottom.leaflet-right" in html_text and "z-index: 1100" in html_text
                 if shutil.which("node"):
                     scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.S)
                     assert scripts

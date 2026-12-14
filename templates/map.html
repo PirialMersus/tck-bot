@@ -75,11 +75,13 @@
     color: var(--muted);
     font-weight: 600;
     line-height: 1.3;
+    min-width: 0;
   }
   .top-actions {
     display: flex;
     gap: 6px;
     align-items: center;
+    flex: 0 0 auto;
   }
   .filters {
     display: flex;
@@ -237,6 +239,7 @@
     flex: 1 1 auto;
     min-height: 240px;
     width: 100%;
+    overflow: hidden;
   }
   #map {
     position: absolute;
@@ -247,7 +250,9 @@
     position: absolute;
     right: 12px;
     bottom: calc(16px + var(--safe-bottom));
-    z-index: 800;
+    /* Выше Leaflet-уголков (z-index 1000 внутри карты), иначе атрибуция
+       и служебные панели карты перекрывают/утаскивают кнопки в углу. */
+    z-index: 1100;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -503,6 +508,35 @@
     font-size: 13px;
     line-height: 1.45;
     color: #0f172a;
+  }
+  /* Подписи отметок: видны только при приближении (zoom >= 15, класс
+     labels-visible на #map ставит zoomend-обработчик). Leaflet пишет
+     opacity инлайном, поэтому !important. */
+  .ev-label {
+    background: rgba(15, 23, 42, 0.9);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    border-radius: 8px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
+  }
+  .ev-label::before {
+    display: none;
+  }
+  #map.labels-visible .ev-label {
+    opacity: 1 !important;
+  }
+  /* Атрибуция Leaflet снизу справа не должна залезать под кнопки +/-/🎯:
+     сдвигаем весь правый нижний контейнер, а не саму атрибуцию. */
+  .leaflet-bottom.leaflet-right {
+    right: 64px;
   }
 </style>
 </head>
@@ -807,7 +841,12 @@ if (typeof L === "undefined") {
           + escapeHtml(ev.place)
           + "<br><span style='color:#475569'>" + escapeHtml(ev.age_text) + escapeHtml(conf) + "</span>";
       });
-      L.marker([group.lat, group.lon], { icon: icon }).bindPopup(popupLines.join("<hr style='margin:6px 0;border:0;border-top:1px solid #e2e8f0'>")).addTo(eventsLayer);
+      const marker = L.marker([group.lat, group.lon], { icon: icon }).bindPopup(popupLines.join("<hr style='margin:6px 0;border:0;border-top:1px solid #e2e8f0'>"));
+      marker.bindTooltip(
+        "<b>" + escapeHtml(primary.place) + "</b><br>" + escapeHtml(kindLabel(primary.kind)),
+        { permanent: true, direction: "top", offset: [0, -18], className: "ev-label", opacity: 0 }
+      );
+      marker.addTo(eventsLayer);
 
       const pt = [group.lat, group.lon];
       allPoints.push(pt);
@@ -1084,6 +1123,12 @@ if (typeof L === "undefined") {
       selectedRadius = Number(btn.dataset.radius) || 350;
     });
   });
+
+  function updateLabelsVisibility() {
+    document.getElementById("map").classList.toggle("labels-visible", map.getZoom() >= 15);
+  }
+  map.on("zoomend", updateLabelsVisibility);
+  updateLabelsVisibility();
 
   document.getElementById("toggleRouteBtn").addEventListener("click", () => {
     const drawer = document.getElementById("routeDrawer");
