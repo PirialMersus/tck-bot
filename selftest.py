@@ -34,6 +34,20 @@ class FakeTelegramBot:
         self.sent_messages.append((chat_id, text, kwargs))
 
 
+class FakeStatusMessage:
+    def __init__(self, msg_list, index):
+        self._msg_list = msg_list
+        self._index = index
+        self.edits = []
+        self.deleted = False
+
+    async def edit_text(self, text, **kwargs):
+        self.edits.append(text)
+
+    async def delete(self):
+        self.deleted = True
+
+
 class FakeMessage:
     def __init__(
         self,
@@ -59,12 +73,16 @@ class FakeMessage:
         self.bot = tg_bot or FakeTelegramBot()
         self.answers = []
         self.photos = []
+        self.status_messages = []
         self.fail_answer = fail_answer
 
     async def answer(self, text, **kwargs):
         if self.fail_answer:
             raise TelegramForbiddenError(method=SendMessage(chat_id=self.chat.id, text=text), message="Forbidden: bot was blocked by the user")
         self.answers.append((text, kwargs))
+        st = FakeStatusMessage(self.answers, len(self.answers) - 1)
+        self.status_messages.append(st)
+        return st
 
     async def answer_photo(self, photo, caption=None, **kwargs):
         if self.fail_answer:
@@ -436,7 +454,10 @@ def test_bot_commands_and_modes():
         asyncio.run(bot.on_text(m_pair, store, None, {}, user_origins, known_users))
         assert len(m_pair.photos) == 1
         assert "Условно безопасный проезд" in m_pair.photos[0][1]
-        assert m_pair.bot.actions == [(2002, "upload_photo")]
+        assert m_pair.bot.actions == [(2002, "typing"), (2002, "upload_photo")]
+        assert "Ищу адреса" in m_pair.answers[0][0]
+        assert m_pair.status_messages[0].edits == ["⏳ Подбираю безопасный объезд и рисую карту..."]
+        assert m_pair.status_messages[0].deleted is True
 
         m_free = FakeMessage("свободный запрос", user_id=4004, chat_id=4004, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_free, store, None, {}, user_origins, known_users))
@@ -444,7 +465,8 @@ def test_bot_commands_and_modes():
 
         m_no_origin = FakeMessage("неизвестно что", user_id=5005, chat_id=5005, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_no_origin, store, None, {}, user_origins, known_users))
-        assert "Сначала пришли геопозицию" in m_no_origin.answers[0][0]
+        assert "Сначала пришли геопозицию" in m_no_origin.answers[-1][0]
+        assert m_no_origin.status_messages[0].deleted is True
 
         m_with_origin = FakeMessage("спорт зал", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_with_origin, store, None, {}, user_origins, known_users))
@@ -452,7 +474,8 @@ def test_bot_commands_and_modes():
 
         m_missing = FakeMessage("куда-то туда -> никуда", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_missing, store, None, {}, user_origins, known_users))
-        assert "Не нашёл:" in m_missing.answers[0][0]
+        assert "Не нашёл:" in m_missing.answers[-1][0]
+        assert m_missing.status_messages[0].deleted is True
 
         async def fake_build_err(http, origin, dest, events):
             raise routing.RouteError("Маршрут не найден.")
@@ -460,7 +483,8 @@ def test_bot_commands_and_modes():
         bot.build_route = fake_build_err
         m_err = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_err, store, None, {}, user_origins, known_users))
-        assert m_err.answers[0][0] == "Маршрут не найден."
+        assert m_err.answers[-1][0] == "Маршрут не найден."
+        assert m_err.status_messages[0].deleted is True
 
         async def fake_build_partial(http, origin, dest, events):
             ev1 = Event(now - 60, 46.45164, 30.74338, "Сегедская", "van")
@@ -492,8 +516,8 @@ def test_bot_commands_and_modes():
         bot.build_route = fake_build_long_detour
         m_long = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_long, store, None, {}, user_origins, known_users))
-        assert len(m_long.photos) == 1 and len(m_long.answers) == 1
-        assert "&waypoints=" in m_long.answers[0][0]
+        assert len(m_long.photos) == 1 and len(m_long.answers) == 2
+        assert "&waypoints=" in m_long.answers[-1][0]
 
         async def fake_render_none(http, origin, dest, res, events, radius_m):
             return None
@@ -501,7 +525,7 @@ def test_bot_commands_and_modes():
         bot.render_route_map = fake_render_none
         m_no_img = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_no_img, store, None, {}, user_origins, known_users))
-        assert len(m_no_img.photos) == 0 and len(m_no_img.answers) == 1
+        assert len(m_no_img.photos) == 0 and len(m_no_img.answers) == 2
 
         ev_ban = SimpleNamespace(
             chat=SimpleNamespace(type="private"),

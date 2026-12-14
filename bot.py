@@ -105,16 +105,33 @@ async def _safe_chat_action(message: Message, action: str, user_origins: dict, k
         return True
 
 
-async def _safe_answer(message: Message, text: str, user_origins: dict, known_users: set, **kwargs) -> bool:
+async def _safe_answer(message: Message, text: str, user_origins: dict, known_users: set, **kwargs):
     try:
-        await message.answer(text, **kwargs)
-        return True
+        return await message.answer(text, **kwargs)
     except TelegramForbiddenError:
         await _handle_forbidden(message.from_user, message.bot, user_origins, known_users)
-        return False
+        return None
     except TelegramAPIError as exc:
         log.warning("answer failed: %s", type(exc).__name__)
-        return False
+        return None
+
+
+async def _safe_edit_status(status_msg, text: str):
+    if status_msg is None:
+        return
+    try:
+        await status_msg.edit_text(text)
+    except TelegramAPIError:
+        pass
+
+
+async def _safe_delete_status(status_msg):
+    if status_msg is None:
+        return
+    try:
+        await status_msg.delete()
+    except TelegramAPIError:
+        pass
 
 
 async def _safe_answer_photo(
@@ -245,6 +262,12 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
     user_id = message.from_user.id if message.from_user else None
     saved_origin = user_origins.get(user_id) if user_id is not None else None
 
+    if not await _safe_chat_action(message, "typing", user_origins, known_users):
+        return
+    status_msg = await _safe_answer(message, "⏳ Ищу адреса и строю маршрут...", user_origins, known_users)
+    if status_msg is None and user_id not in known_users:
+        return
+
     text = message.text.strip()
     parsed = parse_route_parts(text)
     if parsed is None and not saved_origin:
@@ -259,11 +282,13 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
                 missing.append(f"откуда: {o_info}")
             if not d:
                 missing.append(f"куда: {d_info}")
+            await _safe_delete_status(status_msg)
             await _safe_answer(message, "Не нашёл:\n• " + "\n• ".join(missing), user_origins, known_users)
             return
         origin, dest = (o[0], o[1]), (d[0], d[1])
     else:
         if not saved_origin:
+            await _safe_delete_status(status_msg)
             await _safe_answer(
                 message,
                 "Сначала пришли геопозицию или напиши «откуда -> куда» (или «откуда на куда»).",
@@ -273,17 +298,21 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
             return
         d, d_info = await _resolve(http, text, cache)
         if not d:
+            await _safe_delete_status(status_msg)
             await _safe_answer(message, f"Не нашёл: {d_info}", user_origins, known_users)
             return
         origin, dest = saved_origin, (d[0], d[1])
 
+    await _safe_edit_status(status_msg, "⏳ Подбираю безопасный объезд и рисую карту...")
     if not await _safe_chat_action(message, "upload_photo", user_origins, known_users):
+        await _safe_delete_status(status_msg)
         return
     active_events = store.active()
 
     try:
         res = await build_route(http, origin, dest, active_events)
     except RouteError as exc:
+        await _safe_delete_status(status_msg)
         await _safe_answer(message, str(exc), user_origins, known_users)
         return
 
@@ -315,6 +344,7 @@ async def on_text(message: Message, store, http, cache, user_origins: dict, know
 
     body = f"{head}\n\n{link}\n\nОтметки могли устареть или быть ложными."
     map_png = await render_route_map(http, origin, dest, res, active_events, config.AVOID_RADIUS_M)
+    await _safe_delete_status(status_msg)
 
     if map_png:
         photo = BufferedInputFile(map_png, filename="route.png")
