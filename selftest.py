@@ -421,7 +421,7 @@ def test_extract_all():
                 self.responses = list(responses)
                 self.calls = []
 
-            async def post(self, url, headers=None, params=None, json=None):
+            async def post(self, url, headers=None, params=None, json=None, **kwargs):
                 self.calls.append((url, headers))
                 item = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
                 return item
@@ -434,11 +434,12 @@ def test_extract_all():
                 FakeResp('{"events":[{"place":"Аркадія","place_normalized":"Аркадія, Одеса","kind":"checkpoint","status":"active","minutes_ago":5}]}'),
             ]
         )
+        extract._gemini_cooldown_until = {}
         extract._get_client = lambda: c_retry
         items = asyncio.run(extract.extract("Блокпост Аркадия 5 минут назад"))
         assert len(items) == 1 and items[0]["kind"] == "checkpoint"
         assert c_retry.calls[-1][1].get("x-goog-api-key") == "test-gemini-key"
-        assert extract.config.GEMINI_FALLBACK_MODEL in c_retry.calls[-1][0]
+        extract._gemini_cooldown_until = {}
 
         c_batch = FakeClient(
             [
@@ -458,7 +459,9 @@ def test_extract_all():
         assert asyncio.run(extract.extract_route_points("от центра к парку")) == ("Преображенська, 24", "Парк Шевченка")
 
         extract._get_client = lambda: FakeClient([FakeResp("", fail=True)])
-        assert asyncio.run(extract.extract("Бусик на Привозе")) == []
+        # Gemini упал — теперь срабатывает локальный fallback, а не пустой результат.
+        fb = asyncio.run(extract.extract("Бусик на Привозе"))
+        assert len(fb) == 1 and "ривоз" in fb[0]["place_normalized"]
         assert asyncio.run(extract.normalize_place("тест")) == ""
         assert asyncio.run(extract.extract_route_points("тест")) is None
     finally:

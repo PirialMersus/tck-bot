@@ -26,8 +26,11 @@ ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID") or 0)
 RESTRICT_TO_ALLOWED_USER = _bool("RESTRICT_TO_ALLOWED_USER", False)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.0-flash")
+# ВНИМАНИЕ: значения из env (Render/.env) перекрывают эти дефолты. После
+# исчерпания дневной квоты одной модели бот сам уходит на fallback-имена из
+# extract._post_gemini, но основную модель в env тоже стоит держать живой.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 ORS_API_KEY = os.getenv("ORS_API_KEY", "")
 OSRM_BASE_URL = os.getenv("OSRM_BASE_URL", "https://router.project-osrm.org/route/v1/driving").rstrip("/")
 

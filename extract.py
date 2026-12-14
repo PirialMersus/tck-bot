@@ -134,6 +134,9 @@ NEGATION_RE = re.compile(r"\b(?:не\s+чисто|не\s+уехали|не\s+с�
 _client: httpx.AsyncClient | None = None
 _gemini_lock = asyncio.Lock()
 _last_gemini_ts = 0.0
+# Квота у Gemini считается отдельно на модель, поэтому cooldown тоже ведём
+# отдельно на модель: 429 на одной модели не должен блокировать остальные.
+_gemini_cooldown_until: dict[str, float] = {}
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -221,11 +224,103 @@ def clean(data: dict) -> list[dict]:
     return out
 
 
+def _strip_chat_noise(text: str) -> str:
+    s = re.sub(r"[\u200b-\u200d\ufeff]", "", text or "")
+    s = re.split(r"(?:Для связи:|Вступить\s+@|https?://t\.me/|t\.me/)", s, maxsplit=1, flags=re.IGNORECASE)[0]
+    return " ".join(s.split()).strip()
+
+
+def _fallback_extract_local(text: str) -> list[dict]:
+    if not should_analyze_message(text):
+        return []
+    raw_lines = [re.sub(r"[\u200b-\u200d\ufeff]", "", ln).strip() for ln in (text or "").splitlines() if ln.strip()]
+    house_place = ""
+    for ln in raw_lines:
+        if ln.startswith("🏠"):
+            house_place = ln.lstrip("🏠").strip()
+            house_place = re.sub(r"#", "", house_place)
+            house_place = re.sub(r"\b\d{5}\b", "", house_place)
+            house_place = re.sub(r"\([^)]*\)", "", house_place)
+            house_place = " ".join(house_place.replace(" ,", ",").split()).strip(" ,.")
+            break
+
+    clean_text = _strip_chat_noise(text)
+    if not clean_text:
+        return []
+    low = clean_text.lower()
+
+    has_threat = bool(
+        re.search(
+            r"(?:блокпост|\bбп\b|\bтцк\b|бус|газель|олив|туч|патрул|мусора|транспорт\s+тцк|проверка\s+документов)",
+            low,
+        )
+    )
+    is_cleared = bool(CLEARED_REPLY_RE.search(low)) and not NEGATION_RE.search(low)
+    if not has_threat and not is_cleared:
+        return []
+
+    if re.search(r"(?:блокпост|\bбп\b)", low):
+        kind = "checkpoint"
+    elif re.search(r"(?:патрул|пеш|мусора)", low):
+        kind = "patrol"
+    else:
+        kind = "van"
+    status = "cleared" if is_cleared else "active"
+
+    place = house_place
+    if not place:
+        tags = [
+            t.strip(".,!?:;()[]{}\"' ")
+            for t in re.findall(r"#+([А-ЯЁІЇЄҐа-яёіїєґA-Za-z0-9_.-]+)", clean_text)
+        ]
+        tags = [
+            t.replace("_", " ")
+            for t in tags
+            if t.lower() not in {"блокпост", "бп", "тцк", "бус", "бусик", "патруль", "черёмушки", "черемушки", "таирова", "поскот", "центр"}
+        ]
+        if tags:
+            place = " ".join(tags[:2])
+
+    if not place:
+        split_parts = re.split(
+            r"(?:блокпост|\bбп\b|только\s+что|заехали|стоят|стоит|стоїть|очень\s+много|мусора|тцк|бус|проверка|планшет)",
+            clean_text,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )
+        head = split_parts[0].strip()
+        if len(head) < 3 and len(split_parts) > 1:
+            head = re.sub(r"\b\d+\s*(?:мин|минут|минуты|час|часа|часов|хв)\w*\s*(?:назад)?", "", split_parts[1], flags=re.IGNORECASE)
+        head = re.sub(r"#", "", head)
+        head = re.sub(r"^(?:на|в|возле|біля|у|по)\s+", "", head.strip(), flags=re.IGNORECASE)
+        head = re.sub(r"[^\w\s.,'-]", " ", head)
+        head = " ".join(head.split()).strip(" ,.-")
+        if len(head) >= 3:
+            place = head[:80]
+
+    if not place or len(place) < 3:
+        return []
+
+    norm = f"{place}, {config.CITY_NAME}" if config.CITY_NAME.lower() not in place.lower() else place
+    return [{"place": place, "place_normalized": norm, "kind": kind, "status": status, "minutes_ago": 0}]
+
+
 async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> str | None:
     global _last_gemini_ts
     client = http if http is not None else _get_client()
     models = [config.GEMINI_MODEL]
-    for candidate_model in (config.GEMINI_FALLBACK_MODEL, "gemini-2.0-flash", "gemini-2.0-flash-lite"):
+    # Старые имена (gemini-2.0-flash*, gemini-2.5-flash-lite) Google уже вывел
+    # из эксплуатации (404 "no longer available"). Идём от маленьких моделей
+    # к большим: у flash-lite квоты на free tier больше, а для разбора чата
+    # их качества хватает; большая 3.8-flash — только последний резерв.
+    # Квота считается отдельно на модель, поэтому каждая модель в списке —
+    # ещё один дневной лимит в запасе.
+    for candidate_model in (
+        config.GEMINI_FALLBACK_MODEL,
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.8-flash",
+    ):
         if candidate_model and candidate_model not in models:
             models.append(candidate_model)
 
@@ -233,8 +328,10 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
     last_exc: Exception | None = None
 
     for model_name in models:
+        if time.monotonic() < _gemini_cooldown_until.get(model_name, 0.0):
+            continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 async with _gemini_lock:
                     now_mono = time.monotonic()
@@ -243,13 +340,20 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
                     _last_gemini_ts = slot_ts
                 if wait > 0:
                     await asyncio.sleep(wait)
-                resp = await client.post(url, headers=headers, json=payload)
+                # 3.x-модели нередко думают дольше 25 c — общий timeout клиента
+                # из main.py для них тесноват, расширяем на запрос.
+                resp = await client.post(url, headers=headers, json=payload, timeout=60.0)
                 status = getattr(resp, "status_code", 200)
                 if status == 404:
                     break
-                if status in {429, 500, 502, 503, 504}:
-                    if attempt < 2:
-                        await asyncio.sleep(5.0 * (attempt + 1))
+                if status == 429:
+                    # Квота кончилась именно на этой модели — не ретраим её же,
+                    # а сразу пробуем следующую модель со своей квотой.
+                    _gemini_cooldown_until[model_name] = time.monotonic() + 120.0
+                    break
+                if status in {500, 502, 503, 504}:
+                    if attempt < 1:
+                        await asyncio.sleep(1.5)
                         continue
                     break
                 resp.raise_for_status()
@@ -261,11 +365,12 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 if status == 404:
                     break
-                if status in {429, 500, 502, 503, 504} and attempt < 2:
-                    await asyncio.sleep(1.5 * (2**attempt))
-                    continue
-                if status in {429, 503}:
+                if status == 429:
+                    _gemini_cooldown_until[model_name] = time.monotonic() + 120.0
                     break
+                if status in {500, 502, 503, 504} and attempt < 1:
+                    await asyncio.sleep(1.5)
+                    continue
                 raise
     if last_exc is not None:
         raise last_exc
@@ -288,12 +393,13 @@ async def extract(text: str, http: httpx.AsyncClient | None = None) -> list[dict
     }
     try:
         raw = await _post_gemini(payload, http=http)
-        if not raw:
-            return []
+        if raw:
+            parsed = clean(_loads(raw))
+            if parsed:
+                return parsed
     except Exception as exc:
         log.warning("extract failed: %s", type(exc).__name__)
-        return []
-    return clean(_loads(raw))
+    return _fallback_extract_local(text)
 
 
 async def extract_batch(items: list[tuple[int, str]], http: httpx.AsyncClient | None = None) -> dict[int, list[dict]]:
