@@ -715,6 +715,9 @@ def test_map_render():
         _full_cover = [(0, 0, map_render.MAP_WIDTH, map_render.MAP_HEIGHT)]
         assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover)) is False
         assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover), allow_overlap=True) is True
+        # С порогом перекрытия: при полном занятии карты плашка не рисуется.
+        assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover), allow_overlap=True, max_overlap_area=0) is False
+        assert map_render._place_pill_label(_draw, 600, 450, "1. вул. Тестова", map_render._load_font(15, bold=True), (220, 38, 38, 232), list(_full_cover), allow_overlap=True, max_overlap_area=10**9) is True
 
         # Плотная сетка меток: подпись отрисована у каждой (occupied =
         # боксы меток + боксы плашек), а не у первых нескольких, как раньше.
@@ -736,6 +739,30 @@ def test_map_render():
             show_age=False,
         )
         assert len(_occupied) == 2 * len(_cluster)
+
+        # Обзорные параметры (короткая подпись без номера, порог перекрытия):
+        # подписей не меньше 20 из 25, и ни одна не залезает на метки
+        # сильнее порога — это середина между «кашей из плашек» и «одними номерками».
+        _occupied2: list = []
+        map_render._draw_event_markers_and_labels(
+            _ImageDraw.Draw(_overlay),
+            _cluster,
+            _occupied2,
+            map_render._load_font(18, bold=True),
+            map_render._load_font(16, bold=True),
+            now,
+            label_limit=None,
+            numbered=True,
+            show_age=False,
+            place_limit=18,
+            label_prefix_number=False,
+            max_overlap_area=300,
+        )
+        _marker_rects = _occupied2[: len(_cluster)]
+        _label_rects = _occupied2[len(_cluster) :]
+        assert len(_label_rects) >= 20
+        for _rect in _label_rects:
+            assert sum(map_render._overlap_area(_rect, _m) for _m in _marker_rects) <= 300
 
         overview_pool = [
             Event(now - 60, 46.4825, 30.7233, "Одеса", "checkpoint"),

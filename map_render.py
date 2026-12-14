@@ -328,6 +328,7 @@ def _place_pill_label(
     occupied: list[tuple[int, int, int, int]],
     bottom_margin: int = 96,
     allow_overlap: bool = False,
+    max_overlap_area: int | None = None,
 ) -> bool:
     """Нарисовать плашку с подписью около точки; вернуть, удалось ли.
 
@@ -335,9 +336,11 @@ def _place_pill_label(
     расстоянии: в плотной застройке меток плашка может лечь далеко,
     тогда её связывает с точкой лидер-линия. Выбирается позиция с
     минимальным суммарным перекрытием занятых боксов (при равенстве —
-    ближайшая). При allow_overlap плашка рисуется в любом случае
-    (подписи обзорной карты нужны у всех меток), иначе при любом
-    перекрытии подпись молча пропускается, как раньше.
+    ближайшая). При allow_overlap плашка рисуется в любом случае,
+    если не задан max_overlap_area — тогда подпись пропускается,
+    когда даже лучшая позиция перекрывает занятое сильнее порога
+    (середина между «подписи у всех, но кашей» и «чисто, но одними
+    номерками»: на обзорной карте порог разрешает лёгкие касания).
     """
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
@@ -382,6 +385,8 @@ def _place_pill_label(
             chosen_overlap = overlap
 
     if chosen_box is None or (chosen_overlap > 0 and not allow_overlap):
+        return False
+    if max_overlap_area is not None and chosen_overlap > max_overlap_area:
         return False
 
     occupied.append(chosen_box)
@@ -619,6 +624,9 @@ def _draw_event_markers_and_labels(
     label_limit: int | None = 12,
     numbered: bool = False,
     show_age: bool = True,
+    place_limit: int = 24,
+    label_prefix_number: bool = True,
+    max_overlap_area: int | None = None,
 ):
     for _, ex, ey in visible_events:
         occupied.append((int(ex - 20), int(ey - 20), int(ex + 20), int(ey + 20)))
@@ -646,9 +654,19 @@ def _draw_event_markers_and_labels(
         bg = _scale_alpha((*base_rgb, 232), max(0.72, scale), min_alpha=165)
         conf_suffix = f" ×{ev.confirmations}" if getattr(ev, "confirmations", 1) > 1 else ""
         age_part = f" ({_age_label(ev.ts, now)}{conf_suffix})" if show_age else conf_suffix
-        prefix = f"{idx}. " if numbered else f"{tag}: "
-        text = f"{prefix}{_short_place(ev.place)}{age_part}"
-        _place_pill_label(markers_draw, ex, ey, text, label_font, bg, occupied, allow_overlap=True)
+        prefix = f"{idx}. " if numbered and label_prefix_number else ("" if numbered else f"{tag}: ")
+        text = f"{prefix}{_short_place(ev.place, limit=place_limit)}{age_part}"
+        _place_pill_label(
+            markers_draw,
+            ex,
+            ey,
+            text,
+            label_font,
+            bg,
+            occupied,
+            allow_overlap=True,
+            max_overlap_area=max_overlap_area,
+        )
 
 
 def _encode_jpeg(base: Image.Image, overlay: Image.Image) -> bytes:
@@ -794,8 +812,8 @@ def _compose_events_map_sync(
 
     markers_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
     markers_draw = ImageDraw.Draw(markers_layer)
-    symbol_font = _load_font(16, bold=True)
-    label_font = _load_font(19, bold=True)
+    symbol_font = _load_font(18, bold=True)
+    label_font = _load_font(16, bold=True)
     _draw_event_markers_and_labels(
         markers_draw,
         visible_events,
@@ -806,6 +824,9 @@ def _compose_events_map_sync(
         label_limit=None,
         numbered=True,
         show_age=False,
+        place_limit=18,
+        label_prefix_number=False,
+        max_overlap_area=300,
     )
 
     _draw_events_hud(markers_layer, all_events, [ev for ev, _, _ in visible_events])
