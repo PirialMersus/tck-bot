@@ -10,10 +10,13 @@ from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     MenuButtonCommands,
     Message,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 
 import config
@@ -122,6 +125,28 @@ def _keyboard_for_user(user_id: int | None) -> ReplyKeyboardMarkup:
     return MAIN_KEYBOARD
 
 
+def _interactive_map_markup() -> InlineKeyboardMarkup | None:
+    if not config.WEBAPP_URL.startswith("https://"):
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🗺 Открыть интерактивную карту", web_app=WebAppInfo(url=f"{config.WEBAPP_URL}/map"))]]
+    )
+
+
+def _format_events_list(items: list) -> str:
+    checkpoints = [e for e in items if e.kind == "checkpoint"]
+    others = [e for e in items if e.kind != "checkpoint"]
+    sections = []
+    if checkpoints:
+        sections.append("🧱 Блокпосты (за 1.5 ч):\n" + "\n".join(_line(e) for e in checkpoints))
+    if others:
+        sections.append("🚐 ТЦК и патрули (за 1 ч):\n" + "\n".join(_line(e) for e in others))
+    full_text = "\n\n".join(sections)
+    if len(full_text) <= 4000:
+        return full_text
+    return full_text[:3980].rsplit("\n", 1)[0] + "\n…"
+
+
 def _purge_user_data(user_id: int | None, user_origins: dict, known_users: set):
     if user_id is None:
         return
@@ -209,9 +234,10 @@ async def _safe_answer_photo(
     caption: str,
     user_origins: dict,
     known_users: set,
+    **kwargs,
 ) -> bool:
     try:
-        await message.answer_photo(photo=photo, caption=caption)
+        await message.answer_photo(photo=photo, caption=caption, **kwargs)
         return True
     except TelegramForbiddenError:
         await _handle_forbidden(message.from_user, message.bot, user_origins, known_users)
@@ -414,9 +440,21 @@ async def on_events(message: Message, store, user_origins: dict, known_users: se
     if not items:
         await _safe_answer(message, "Активных отметок нет.", user_origins, known_users, reply_markup=kb)
         return
+    await _safe_answer(
+        message,
+        _format_events_list(items),
+        user_origins,
+        known_users,
+        reply_markup=kb,
+    )
     if http is not None:
         await _safe_chat_action(message, "upload_photo", user_origins, known_users)
-        map_jpg = await render_events_map(http, items, config.AVOID_RADIUS_M)
+        map_jpg = await render_events_map(
+            http,
+            items,
+            config.AVOID_RADIUS_M,
+            city_center=(config.CITY_LAT, config.CITY_LON),
+        )
         if map_jpg:
             photo = BufferedInputFile(map_jpg, filename="events.jpg")
             await _safe_answer_photo(
@@ -425,15 +463,8 @@ async def on_events(message: Message, store, user_origins: dict, known_users: se
                 "🗺 Карта активных отметок (ТЦК и патрули за 1 ч, блокпосты за 1.5 ч)",
                 user_origins,
                 known_users,
+                reply_markup=_interactive_map_markup(),
             )
-    list_text = "Сейчас учитываю (ТЦК за 1 ч, блокпосты за 1.5 ч):\n" + "\n".join(_line(e) for e in items)
-    await _safe_answer(
-        message,
-        list_text[:4000],
-        user_origins,
-        known_users,
-        reply_markup=kb,
-    )
 
 
 @router.message(F.text == BTN_ACTIVE_USERS)

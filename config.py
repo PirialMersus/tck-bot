@@ -28,3 +28,4 @@ CITY_RADIUS_KM = float(os.getenv("CITY_RADIUS_KM") or 40)
 
 TTL_MINUTES = int(os.getenv("TTL_MINUTES") or 60)
 AVOID_RADIUS_M = int(os.getenv("AVOID_RADIUS_M") or 350)
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")

@@ -9,6 +9,7 @@ from aiogram import Dispatcher
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.methods import SendChatAction, SendMessage
 from aiogram.types import Chat, MenuButtonCommands, Message, Update, User
+from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 import bot
@@ -371,12 +372,24 @@ def test_map_render():
             img = Image.open(io.BytesIO(img_bytes))
             assert img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
 
-        ev_map_bytes = asyncio.run(map_render.render_events_map(object(), events, 350))
+        ev_map_bytes = asyncio.run(map_render.render_events_map(object(), events, 350, city_center=(46.4825, 30.7233)))
         assert ev_map_bytes is not None and ev_map_bytes.startswith(b"\xff\xd8\xff")
         ev_img = Image.open(io.BytesIO(ev_map_bytes))
         assert ev_img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
         assert asyncio.run(map_render.render_events_map(object(), [], 350)) is None
         assert asyncio.run(map_render.render_events_map(None, events, 350)) is None
+
+        overview_pool = [
+            Event(now - 60, 46.4825, 30.7233, "Одеса", "checkpoint"),
+            Event(now - 120, 46.445, 30.745, "вулиця Сегедська, Одеса", "van"),
+            Event(now - 180, 46.4451, 30.7451, "Сегедська 2, Одеса", "van"),
+            Event(now - 240, 46.455, 30.750, "Французький бульвар, Одеса", "checkpoint"),
+            Event(now - 300, 46.622, 31.100, "вулиця Новобілярська, Южне", "patrol"),
+        ]
+        deduped, focus = map_render._prepare_overview_events(overview_pool, (46.4825, 30.7233))
+        assert all(ev.place != "Одеса" for ev in deduped)
+        assert len(deduped) == 3
+        assert len(focus) == 2
 
         async def fail_tile(http, z, x, y):
             return None
@@ -723,15 +736,17 @@ def test_bot_ui_and_menu():
         dp = Dispatcher(store=store, http=object(), cache={}, user_origins={2002: (46.48, 30.72)}, known_users={2002})
         prev_parent = bot.router.parent_router
         prev_admin_id = bot.config.ALLOWED_USER_ID
+        prev_webapp_url = bot.config.WEBAPP_URL
         orig_render_events = bot.render_events_map
         bot.config.ALLOWED_USER_ID = 777
+        bot.config.WEBAPP_URL = "https://example.onrender.com"
         bot.WAITING_SUPPORT_USERS.clear()
         bot.SUPPORT_REPLY_TARGETS.clear()
         bot.router._parent_router = None
         dp.include_router(bot.router)
         mock_bot = MockBot()
 
-        async def fake_render_events(http, items, radius_m):
+        async def fake_render_events(http, items, radius_m, city_center=None):
             return b"\xff\xd8\xff\xe0fake-events-jpg"
 
         bot.render_events_map = fake_render_events
@@ -791,10 +806,22 @@ def test_bot_ui_and_menu():
                 ),
             )
             await dp.feed_update(mock_bot, upd_events_with_data)
+
+            app = main.create_web_app(store)
+            async with TestClient(TestServer(app)) as client:
+                r_map = await client.get("/map")
+                assert r_map.status == 200
+                html_text = await r_map.text()
+                assert "leaflet" in html_text and "/api/events" in html_text
+                r_api = await client.get("/api/events")
+                assert r_api.status == 200
+                data = await r_api.json()
+                assert len(data["events"]) == 2
         finally:
             bot.render_events_map = orig_render_events
             bot.router._parent_router = prev_parent
             bot.config.ALLOWED_USER_ID = prev_admin_id
+            bot.config.WEBAPP_URL = prev_webapp_url
             bot.WAITING_SUPPORT_USERS.clear()
             bot.SUPPORT_REPLY_TARGETS.clear()
 
@@ -813,11 +840,13 @@ def test_bot_ui_and_menu():
         assert sent[7].chat_id == 2002 and "💬 Ответ разработчика:" in sent[7].text
         assert "Исправлено, попробуйте снова" in sent[7].text
         assert sent[8].chat_id == 777 and sent[8].text == "✅ Ответ отправлен пользователю."
-        assert type(sent[9]).__name__ == "SendChatAction"
-        assert type(sent[10]).__name__ == "SendPhoto"
-        assert "Карта активных отметок" in sent[10].caption
-        assert type(sent[11]).__name__ == "SendMessage"
-        assert "Блокпост 10 Апреля" in sent[11].text and "Сегедская" in sent[11].text
+        assert type(sent[9]).__name__ == "SendMessage"
+        assert "Блокпосты (за 1.5 ч)" in sent[9].text and "ТЦК и патрули (за 1 ч)" in sent[9].text
+        assert "Блокпост 10 Апреля" in sent[9].text and "Сегедская" in sent[9].text
+        assert type(sent[10]).__name__ == "SendChatAction"
+        assert type(sent[11]).__name__ == "SendPhoto"
+        assert "Карта активных отметок" in sent[11].caption
+        assert sent[11].reply_markup.inline_keyboard[0][0].web_app.url == "https://example.onrender.com/map"
 
     asyncio.run(verify_menu_buttons())
 

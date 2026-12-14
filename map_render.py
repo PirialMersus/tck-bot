@@ -2,19 +2,20 @@ import asyncio
 import io
 import logging
 import math
+import re
 import time
 from collections import OrderedDict
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
-from geo import min_dist_to_polyline_m
+from geo import haversine_m, min_dist_to_polyline_m
 
 log = logging.getLogger("map_render")
 
 TILE_SIZE = 256
-MAP_WIDTH = 960
-MAP_HEIGHT = 720
+MAP_WIDTH = 1440
+MAP_HEIGHT = 1080
 TILE_URLS = (
     "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     "https://a.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
@@ -96,8 +97,8 @@ def _choose_zoom_and_center(points: list[tuple[float, float]], max_zoom: int = 1
     min_lon = min(p[1] for p in points)
     max_lon = max(p[1] for p in points)
 
-    usable_w = MAP_WIDTH - 80
-    usable_h = MAP_HEIGHT - 136
+    usable_w = MAP_WIDTH - 120
+    usable_h = MAP_HEIGHT - 170
 
     for z in range(max_zoom, 10, -1):
         x1, y1 = _lat_lon_to_world_px(max_lat, min_lon, z)
@@ -136,7 +137,7 @@ async def _fetch_tile(http, z: int, x: int, y: int) -> Image.Image | None:
                     img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
                     _tile_cache[key] = resp.content
                     _tile_cache.move_to_end(key)
-                    while len(_tile_cache) > 256:
+                    while len(_tile_cache) > 512:
                         _tile_cache.popitem(last=False)
                     return img
             except Exception:
@@ -200,9 +201,18 @@ def _draw_solid_route(draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]],
         draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=fill_color)
 
 
-def _short_place(place: str, limit: int = 20) -> str:
+def _short_place(place: str, limit: int = 26) -> str:
     clean = " ".join((place or "").split())
     clean = clean.split(",")[0].strip()
+    replacements = (
+        (r"^(?:вулиця|улица)\s+", "ул. "),
+        (r"^(?:провулок|переулок)\s+", "пер. "),
+        (r"^проспект\s+", "пр. "),
+        (r"^(?:площа|площадь)\s+", "пл. "),
+        (r"^бульвар\s+", "бул. "),
+    )
+    for pattern, repl in replacements:
+        clean = re.sub(pattern, repl, clean, flags=re.IGNORECASE)
     if len(clean) <= limit:
         return clean
     return clean[: limit - 1].rstrip() + "…"
@@ -240,12 +250,16 @@ def _place_pill_label(
         (anchor_x - bw / 2, anchor_y - 21 - bh),
         (anchor_x + 21, anchor_y - bh / 2),
         (anchor_x - 21 - bw, anchor_y - bh / 2),
+        (anchor_x + 18, anchor_y + 18),
+        (anchor_x - 18 - bw, anchor_y + 18),
+        (anchor_x + 18, anchor_y - 18 - bh),
+        (anchor_x - 18 - bw, anchor_y - 18 - bh),
     ]
 
     chosen_box = None
     for cx, cy in candidates:
-        x1 = max(10, min(MAP_WIDTH - bw - 10, int(round(cx))))
-        y1 = max(74, min(MAP_HEIGHT - bh - 54, int(round(cy))))
+        x1 = max(12, min(MAP_WIDTH - bw - 12, int(round(cx))))
+        y1 = max(78, min(MAP_HEIGHT - bh - 56, int(round(cy))))
         rect = (x1, y1, x1 + bw, y1 + bh)
         if all(not _boxes_overlap(rect, occ) for occ in occupied):
             chosen_box = rect
@@ -469,12 +483,48 @@ async def render_route_map(http, origin, dest, result, events, radius_m: float) 
         return None
 
 
-async def render_events_map(http, events, radius_m: float) -> bytes | None:
+def _is_generic_city_place(place: str) -> bool:
+    clean = " ".join((place or "").strip().lower().split())
+    return clean in {"одеса", "одесса", "чорноморськ", "черноморск", "южне", "южный"}
+
+
+def _prepare_overview_events(events: list, city_center: tuple[float, float] | None):
+    specific = [ev for ev in events if not _is_generic_city_place(ev.place)]
+    pool = specific if specific else list(events)
+
+    deduped = []
+    for ev in pool:
+        too_close = any(
+            (existing.kind == ev.kind and haversine_m(existing.lat, existing.lon, ev.lat, ev.lon) < 180)
+            or haversine_m(existing.lat, existing.lon, ev.lat, ev.lon) < 100
+            for existing in deduped
+        )
+        if not too_close:
+            deduped.append(ev)
+
+    focus_points = [(ev.lat, ev.lon) for ev in deduped]
+    if city_center is not None:
+        in_city = [
+            (ev.lat, ev.lon)
+            for ev in deduped
+            if haversine_m(city_center[0], city_center[1], ev.lat, ev.lon) <= 14000
+        ]
+        if len(in_city) >= 2:
+            focus_points = in_city
+    return deduped, focus_points
+
+
+async def render_events_map(
+    http,
+    events,
+    radius_m: float,
+    city_center: tuple[float, float] | None = None,
+) -> bytes | None:
     if not events or http is None:
         return None
     try:
-        points = [(ev.lat, ev.lon) for ev in events]
-        max_zoom = 14 if len(points) == 1 else 15
+        map_events, points = _prepare_overview_events(list(events), city_center)
+        max_zoom = 14 if len(points) == 1 else 14
         zoom, center_wx, center_wy = _choose_zoom_and_center(points, max_zoom=max_zoom)
         top_left_wx = center_wx - MAP_WIDTH / 2.0
         top_left_wy = center_wy - MAP_HEIGHT / 2.0
@@ -487,16 +537,164 @@ async def render_events_map(http, events, radius_m: float) -> bytes | None:
             wx, wy = _lat_lon_to_world_px(lat, lon, zoom)
             return wx - top_left_wx, wy - top_left_wy
 
-        base, visible_events = _composite_event_zones(base, events, to_px, zoom, radius_m)
+        base, visible_events = _composite_event_zones(base, map_events, to_px, zoom, radius_m)
 
         markers_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
         markers_draw = ImageDraw.Draw(markers_layer)
         symbol_font = _load_font(13, bold=True)
-        label_font = _load_font(11, bold=True)
-        _draw_event_markers_and_labels(markers_draw, visible_events, [], symbol_font, label_font, time.time(), label_limit=16)
+        label_font = _load_font(12, bold=True)
+        _draw_event_markers_and_labels(
+            markers_draw,
+            visible_events,
+            [],
+            symbol_font,
+            label_font,
+            time.time(),
+            label_limit=28,
+        )
 
-        _draw_events_hud(markers_layer, events, [ev for ev, _, _ in visible_events])
+        _draw_events_hud(markers_layer, list(events), [ev for ev, _, _ in visible_events])
         return _encode_jpeg(base, markers_layer)
     except Exception as exc:
         log.warning("render_events_map failed: %s: %s", type(exc).__name__, exc)
         return None
+
+
+def build_interactive_map_html() -> str:
+    return """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Карта активных отметок</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; }
+  body { display: flex; flex-direction: column; height: 100dvh; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; background: #0f172a; border-bottom: 1px solid #1e293b; z-index: 1000; }
+  .stats { font-size: 13px; color: #cbd5e1; font-weight: 600; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn { border: 1px solid #334155; background: #1e293b; color: #e2e8f0; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .btn.active { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+  #map { flex: 1; width: 100%; }
+  .marker-badge { width: 26px; height: 26px; border-radius: 50%; border: 2px solid #ffffff; color: #ffffff; font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.45); }
+  .marker-tck { background: #dc2626; }
+  .marker-bp { background: #7e22ce; border-radius: 6px; transform: rotate(45deg); }
+  .marker-bp span { transform: rotate(-45deg); display: inline-block; }
+  .leaflet-popup-content { font-size: 13px; line-height: 1.4; color: #0f172a; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <div class="stats" id="stats">Загрузка отметок...</div>
+  <div class="filters">
+    <button class="btn active" data-filter="all">Все</button>
+    <button class="btn" data-filter="tck">ТЦК</button>
+    <button class="btn" data-filter="checkpoint">Блокпосты</button>
+    <button class="btn" id="refreshBtn">↻</button>
+  </div>
+</div>
+<div id="map"></div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+const map = L.map("map", { zoomControl: true }).setView([46.4825, 30.7233], 12);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 18,
+  attribution: "&copy; OpenStreetMap"
+}).addTo(map);
+
+const layerGroup = L.layerGroup().addTo(map);
+let currentFilter = "all";
+let lastData = null;
+let initialFitted = false;
+
+function kindLabel(kind) {
+  if (kind === "checkpoint") return "Блокпост";
+  if (kind === "patrol") return "Патруль (ТЦК)";
+  return "Микроавтобус (ТЦК)";
+}
+
+function escapeHtml(value) {
+  return String(value || "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  })[ch]);
+}
+
+function renderMarkers() {
+  if (!lastData) return;
+  layerGroup.clearLayers();
+  const radius = lastData.radius_m || 350;
+  const center = lastData.center || { lat: 46.4825, lon: 30.7233 };
+  const all = lastData.events || [];
+  const filtered = all.filter((ev) => {
+    if (currentFilter === "checkpoint") return ev.kind === "checkpoint";
+    if (currentFilter === "tck") return ev.kind !== "checkpoint";
+    return true;
+  });
+
+  const tckCount = all.filter((e) => e.kind !== "checkpoint").length;
+  const bpCount = all.filter((e) => e.kind === "checkpoint").length;
+  document.getElementById("stats").textContent = "Отметок: " + filtered.length + " (ТЦК " + tckCount + ", БП " + bpCount + ")";
+
+  const cityPoints = [];
+  const allPoints = [];
+
+  filtered.forEach((ev) => {
+    const isBp = ev.kind === "checkpoint";
+    const color = isBp ? "#7e22ce" : "#dc2626";
+    L.circle([ev.lat, ev.lon], {
+      radius: radius,
+      color: color,
+      weight: 1.5,
+      opacity: 0.65,
+      fillColor: color,
+      fillOpacity: 0.16
+    }).addTo(layerGroup);
+
+    const html = isBp ? "<div class='marker-badge marker-bp'><span>Б</span></div>" : "<div class='marker-badge marker-tck'>Т</div>";
+    const icon = L.divIcon({ className: "", html: html, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const popup = "<b>" + escapeHtml(kindLabel(ev.kind)) + "</b><br>" + escapeHtml(ev.place) + "<br><span style='color:#475569'>" + escapeHtml(ev.age_text) + "</span>";
+    L.marker([ev.lat, ev.lon], { icon: icon }).bindPopup(popup).addTo(layerGroup);
+
+    const pt = [ev.lat, ev.lon];
+    allPoints.push(pt);
+    const dLat = (ev.lat - center.lat) * 111.0;
+    const dLon = (ev.lon - center.lon) * 76.0;
+    if (Math.hypot(dLat, dLon) <= 14) cityPoints.push(pt);
+  });
+
+  if (!initialFitted && allPoints.length > 0) {
+    const target = cityPoints.length >= 2 ? cityPoints : allPoints;
+    map.fitBounds(L.latLngBounds(target).pad(0.12), { maxZoom: 14 });
+    initialFitted = true;
+  }
+}
+
+async function loadEvents() {
+  try {
+    const resp = await fetch("/api/events", { cache: "no-store" });
+    lastData = await resp.json();
+    renderMarkers();
+  } catch (err) {
+    document.getElementById("stats").textContent = "Ошибка загрузки отметок";
+  }
+}
+
+document.querySelectorAll(".btn[data-filter]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".btn[data-filter]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentFilter = btn.dataset.filter;
+    renderMarkers();
+  });
+});
+
+document.getElementById("refreshBtn").addEventListener("click", loadEvents);
+loadEvents();
+</script>
+</body>
+</html>"""

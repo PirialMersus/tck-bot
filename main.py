@@ -13,6 +13,7 @@ import bot as bot_module
 import config
 from extract import extract
 from geo import geocode
+from map_render import build_interactive_map_html
 from store import Event, Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -21,14 +22,55 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("main")
 
 
-async def start_health_server():
+def _format_age(ts: float, now: float) -> str:
+    mins = max(0, int((now - ts) // 60))
+    return f"{mins} мин назад" if mins < 60 else f"{mins // 60} ч {mins % 60} мин назад"
+
+
+def create_web_app(store: Store | None = None) -> web.Application:
     app = web.Application()
+    map_html = build_interactive_map_html()
 
     async def ok(_request):
         return web.Response(text="ok")
 
+    async def interactive_map(_request):
+        return web.Response(
+            text=map_html,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_events(_request):
+        now = time.time()
+        items = store.active_overview(now) if store is not None and hasattr(store, "active_overview") else (store.active(now) if store is not None else [])
+        payload = {
+            "updated_at": int(now),
+            "radius_m": config.AVOID_RADIUS_M,
+            "center": {"lat": config.CITY_LAT, "lon": config.CITY_LON},
+            "events": [
+                {
+                    "lat": ev.lat,
+                    "lon": ev.lon,
+                    "place": ev.place,
+                    "kind": ev.kind,
+                    "minutes_ago": max(0, int((now - ev.ts) // 60)),
+                    "age_text": _format_age(ev.ts, now),
+                }
+                for ev in items
+            ],
+        }
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/", ok)
     app.router.add_get("/health", ok)
+    app.router.add_get("/map", interactive_map)
+    app.router.add_get("/api/events", api_events)
+    return app
+
+
+async def start_health_server(store: Store | None = None):
+    app = create_web_app(store)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", 8080))
@@ -121,7 +163,7 @@ async def main():
     )
     dp.include_router(bot_module.router)
 
-    await start_health_server()
+    await start_health_server(store)
     log.info("запущено: слежу за %d групп(ами)", len(config.GROUPS))
     await asyncio.gather(tg.run_until_disconnected(), dp.start_polling(bot))
 
