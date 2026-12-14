@@ -19,7 +19,7 @@ from aiogram.types import (
 import config
 from extract import extract_route_points, normalize_place
 from geo import geocode_detailed, min_dist_to_polyline_m, sample_points
-from map_render import render_route_map
+from map_render import render_events_map, render_route_map
 from routing import RouteError, build_route
 
 log = logging.getLogger("bot")
@@ -42,17 +42,15 @@ BOT_SHORT_DESCRIPTION = (
 
 BOT_COMMANDS = [
     BotCommand(command="start", description="Главное меню и инструкция"),
-    BotCommand(command="events", description="Активные отметки сейчас"),
-    BotCommand(command="help", description="Как пользоваться ботом"),
+    BotCommand(command="events", description="Активные отметки на карте"),
+    BotCommand(command="help", description="Написать разработчику"),
 ]
 
-BTN_LOCATION = "📍 Моя геопозиция"
 BTN_EVENTS = "📡 Активные отметки"
 BTN_HELP = "ℹ️ Помощь"
 BTN_ACTIVE_USERS = "👥 Активные юзеры"
 
 BASE_KEYBOARD_ROWS = [
-    [KeyboardButton(text=BTN_LOCATION, request_location=True)],
     [KeyboardButton(text=BTN_EVENTS), KeyboardButton(text=BTN_HELP)],
 ]
 
@@ -70,6 +68,8 @@ MAIN_KEYBOARD = _build_keyboard()
 ADMIN_KEYBOARD = _build_keyboard([[KeyboardButton(text=BTN_ACTIVE_USERS)]])
 
 USER_LABELS: dict[int, str] = {}
+WAITING_SUPPORT_USERS: set[int] = set()
+SUPPORT_REPLY_TARGETS: dict[int, int] = {}
 
 HELP = (
     "🛡 <b>Навигатор объезда</b>\n"
@@ -80,11 +80,11 @@ HELP = (
     "• <code>Фонтанская дорога, 25Ж на фитнес-стадиум</code>\n"
     "• <code>от Привоза до Аркадии</code>\n\n"
     "2️⃣ <b>От вашей геопозиции</b>\n"
-    "Нажмите <b>«📍 Моя геопозиция»</b> внизу (или 📎 → Геопозиция) и затем отправьте точку назначения.\n\n"
+    "Пришлите геопозицию через скрепку (📎 → Геопозиция) и затем отправьте точку назначения.\n\n"
     "<b>Что вы получите</b>\n"
     "🗺 Карту со схемой объезда и отметками\n"
     "🔗 Готовую ссылку для Google Maps\n"
-    "📡 <code>/events</code> — что бот сейчас учитывает\n\n"
+    "📡 <code>/events</code> — карта и список активных отметок\n\n"
     "⚠️ <i>Отметки берутся только из сообщений в чатах: бот не видит самых свежих событий и не отличает ложные.</i>"
 )
 
@@ -128,6 +128,7 @@ def _purge_user_data(user_id: int | None, user_origins: dict, known_users: set):
     user_origins.pop(user_id, None)
     known_users.discard(user_id)
     USER_LABELS.pop(user_id, None)
+    WAITING_SUPPORT_USERS.discard(user_id)
 
 
 async def _notify_admin(bot, text: str):
@@ -304,11 +305,77 @@ async def setup_bot_ui(bot: Bot):
             log.warning("%s failed: %s", name, type(exc).__name__)
 
 
-@router.message(Command("start", "help"))
-@router.message(F.text == BTN_HELP)
+def _remember_support_reply_target(admin_msg_id: int | None, user_id: int | None):
+    if admin_msg_id is None or user_id is None:
+        return
+    SUPPORT_REPLY_TARGETS[admin_msg_id] = user_id
+    while len(SUPPORT_REPLY_TARGETS) > 500:
+        oldest_key = next(iter(SUPPORT_REPLY_TARGETS))
+        SUPPORT_REPLY_TARGETS.pop(oldest_key, None)
+
+
+def _extract_support_target(reply_msg) -> int | None:
+    if reply_msg is None:
+        return None
+    reply_id = getattr(reply_msg, "message_id", None)
+    if reply_id in SUPPORT_REPLY_TARGETS:
+        return SUPPORT_REPLY_TARGETS[reply_id]
+    reply_text = getattr(reply_msg, "text", None) or ""
+    if "📩 Сообщение в поддержку от пользователя:" in reply_text:
+        match = re.search(r"\bid:\s*(\d+)\)", reply_text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+async def _try_handle_admin_reply(message: Message, user_origins: dict, known_users: set) -> bool:
+    user_id = message.from_user.id if message.from_user else None
+    if not config.ALLOWED_USER_ID or user_id != config.ALLOWED_USER_ID:
+        return False
+    target_user_id = _extract_support_target(getattr(message, "reply_to_message", None))
+    if target_user_id is None:
+        return False
+    reply_text = (message.text or "").strip()
+    if not reply_text:
+        return True
+    try:
+        await message.bot.send_message(target_user_id, f"💬 Ответ разработчика:\n\n{reply_text}")
+    except TelegramForbiddenError:
+        _purge_user_data(target_user_id, user_origins, known_users)
+        await _safe_answer(
+            message,
+            "🔴 Не удалось отправить: пользователь заблокировал бота.",
+            user_origins,
+            known_users,
+            reply_markup=ADMIN_KEYBOARD,
+        )
+        return True
+    except TelegramAPIError as exc:
+        log.warning("support reply failed: %s", type(exc).__name__)
+        await _safe_answer(
+            message,
+            "Не удалось отправить ответ пользователю.",
+            user_origins,
+            known_users,
+            reply_markup=ADMIN_KEYBOARD,
+        )
+        return True
+    await _safe_answer(
+        message,
+        "✅ Ответ отправлен пользователю.",
+        user_origins,
+        known_users,
+        reply_markup=ADMIN_KEYBOARD,
+    )
+    return True
+
+
+@router.message(Command("start"))
 async def on_help(message: Message, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
     user_id = message.from_user.id if message.from_user else None
+    if user_id is not None:
+        WAITING_SUPPORT_USERS.discard(user_id)
     await _safe_answer(
         message,
         HELP,
@@ -319,19 +386,50 @@ async def on_help(message: Message, user_origins: dict, known_users: set):
     )
 
 
-@router.message(Command("events"))
-@router.message(F.text == BTN_EVENTS)
-async def on_events(message: Message, store, user_origins: dict, known_users: set):
+@router.message(Command("help"))
+@router.message(F.text == BTN_HELP)
+async def on_support(message: Message, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
     user_id = message.from_user.id if message.from_user else None
+    if user_id is not None:
+        WAITING_SUPPORT_USERS.add(user_id)
+    await _safe_answer(
+        message,
+        "Введите сообщение, оно отправится разработчику, и он вам ответит.",
+        user_origins,
+        known_users,
+        reply_markup=_keyboard_for_user(user_id),
+    )
+
+
+@router.message(Command("events"))
+@router.message(F.text == BTN_EVENTS)
+async def on_events(message: Message, store, user_origins: dict, known_users: set, http=None):
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
+    user_id = message.from_user.id if message.from_user else None
+    if user_id is not None:
+        WAITING_SUPPORT_USERS.discard(user_id)
     kb = _keyboard_for_user(user_id)
-    items = store.active()
+    items = store.active_overview() if hasattr(store, "active_overview") else store.active()
     if not items:
         await _safe_answer(message, "Активных отметок нет.", user_origins, known_users, reply_markup=kb)
         return
+    if http is not None:
+        await _safe_chat_action(message, "upload_photo", user_origins, known_users)
+        map_jpg = await render_events_map(http, items, config.AVOID_RADIUS_M)
+        if map_jpg:
+            photo = BufferedInputFile(map_jpg, filename="events.jpg")
+            await _safe_answer_photo(
+                message,
+                photo,
+                "🗺 Карта активных отметок (ТЦК и патрули за 1 ч, блокпосты за 1.5 ч)",
+                user_origins,
+                known_users,
+            )
+    list_text = "Сейчас учитываю (ТЦК за 1 ч, блокпосты за 1.5 ч):\n" + "\n".join(_line(e) for e in items)
     await _safe_answer(
         message,
-        "Сейчас учитываю:\n" + "\n".join(_line(e) for e in items),
+        list_text[:4000],
         user_origins,
         known_users,
         reply_markup=kb,
@@ -341,6 +439,8 @@ async def on_events(message: Message, store, user_origins: dict, known_users: se
 @router.message(F.text == BTN_ACTIVE_USERS)
 async def on_active_users(message: Message, user_origins: dict, known_users: set):
     user_id = message.from_user.id if message.from_user else None
+    if user_id is not None:
+        WAITING_SUPPORT_USERS.discard(user_id)
     if not config.ALLOWED_USER_ID or user_id != config.ALLOWED_USER_ID:
         await _safe_answer(
             message,
@@ -381,6 +481,7 @@ async def on_location(message: Message, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
     user_id = message.from_user.id if message.from_user else None
     if user_id is not None:
+        WAITING_SUPPORT_USERS.discard(user_id)
         user_origins[user_id] = (message.location.latitude, message.location.longitude)
     await _safe_answer(
         message,
@@ -408,6 +509,28 @@ async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
 async def on_text(message: Message, store, http, cache, user_origins: dict, known_users: set):
     await _ensure_user_registered(message.from_user, message.bot, known_users)
     user_id = message.from_user.id if message.from_user else None
+    if await _try_handle_admin_reply(message, user_origins, known_users):
+        return
+    if user_id is not None and user_id in WAITING_SUPPORT_USERS:
+        WAITING_SUPPORT_USERS.discard(user_id)
+        support_text = (message.text or "").strip()
+        if config.ALLOWED_USER_ID and message.bot is not None:
+            try:
+                sent_msg = await message.bot.send_message(
+                    config.ALLOWED_USER_ID,
+                    f"📩 Сообщение в поддержку от пользователя:\n{_format_user(message.from_user)}\n\n{support_text}",
+                )
+                _remember_support_reply_target(getattr(sent_msg, "message_id", None), user_id)
+            except Exception as exc:
+                log.warning("support forward failed: %s", type(exc).__name__)
+        await _safe_answer(
+            message,
+            "✅ Сообщение отправлено разработчику. Ожидайте ответ.",
+            user_origins,
+            known_users,
+            reply_markup=_keyboard_for_user(user_id),
+        )
+        return
     saved_origin = user_origins.get(user_id) if user_id is not None else None
 
     if not await _safe_chat_action(message, "typing", user_origins, known_users):

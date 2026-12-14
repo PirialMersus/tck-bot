@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from aiogram import Dispatcher
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
-from aiogram.methods import SendMessage
+from aiogram.methods import SendChatAction, SendMessage
 from aiogram.types import Chat, MenuButtonCommands, Message, Update, User
 from PIL import Image
 
@@ -203,6 +203,14 @@ def test_store():
     s.add(Event(now - 3000, 46.48, 30.72, "A", "van"), now)
     assert not s.active(now + 1000)
 
+    s_cp = Store(60, checkpoint_ttl_minutes=90)
+    assert not s_cp.add(Event(now - 70 * 60, 46.48, 30.72, "OldVan", "van"), now)
+    assert s_cp.add(Event(now - 75 * 60, 46.49, 30.73, "Checkpoint75", "checkpoint"), now)
+    assert s_cp.add(Event(now - 20 * 60, 46.47, 30.71, "FreshVan", "van"), now)
+    assert len(s_cp.active(now)) == 1 and s_cp.active(now)[0].place == "FreshVan"
+    assert len(s_cp.active_overview(now)) == 2
+    assert not s_cp.add(Event(now - 95 * 60, 46.46, 30.70, "OldCheckpoint", "checkpoint"), now)
+
 
 def test_extract_all():
     raw = '```json\n{"events":[{"place":"Привоз","place_normalized":"Привоз, Одеса","kind":"VAN?","status":"cleared","minutes_ago":"15"},{"foo":1}]}\n```'
@@ -362,6 +370,13 @@ def test_map_render():
             assert img_bytes is not None and img_bytes.startswith(b"\xff\xd8\xff")
             img = Image.open(io.BytesIO(img_bytes))
             assert img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
+
+        ev_map_bytes = asyncio.run(map_render.render_events_map(object(), events, 350))
+        assert ev_map_bytes is not None and ev_map_bytes.startswith(b"\xff\xd8\xff")
+        ev_img = Image.open(io.BytesIO(ev_map_bytes))
+        assert ev_img.size == (map_render.MAP_WIDTH, map_render.MAP_HEIGHT)
+        assert asyncio.run(map_render.render_events_map(object(), [], 350)) is None
+        assert asyncio.run(map_render.render_events_map(None, events, 350)) is None
 
         async def fail_tile(http, z, x, y):
             return None
@@ -625,9 +640,11 @@ def test_bot_ui_and_menu():
     assert len(bot.BOT_COMMANDS) == 3
 
     rows = bot.MAIN_KEYBOARD.keyboard
-    assert len(rows) == 2
-    assert len(rows[0]) == 1 and rows[0][0].request_location is True
-    assert [btn.text for btn in rows[1]] == [bot.BTN_EVENTS, bot.BTN_HELP]
+    assert len(rows) == 1
+    assert [btn.text for btn in rows[0]] == [bot.BTN_EVENTS, bot.BTN_HELP]
+    admin_rows = bot.ADMIN_KEYBOARD.keyboard
+    assert len(admin_rows) == 2
+    assert [btn.text for btn in admin_rows[1]] == [bot.BTN_ACTIVE_USERS]
 
     class TagValidator(HTMLParser):
         def __init__(self):
@@ -680,36 +697,54 @@ def test_bot_ui_and_menu():
 
     async def verify_menu_buttons():
         sent = []
+        msg_seq = 100
 
         class MockBot:
             id = 1
 
             async def __call__(self, method, request_timeout=None):
+                nonlocal msg_seq
+                msg_seq += 1
                 sent.append(method)
                 return Message(
-                    message_id=1,
+                    message_id=msg_seq,
                     date=datetime.datetime.now(),
-                    chat=Chat(id=2002, type="private"),
-                    text="ok",
+                    chat=Chat(id=method.chat_id, type="private"),
+                    text=getattr(method, "text", "ok") or "ok",
                 )
 
-        dp = Dispatcher(store=Store(60), http=None, cache={}, user_origins={2002: (46.48, 30.72)}, known_users={2002})
+            async def send_message(self, chat_id, text, **kwargs):
+                return await self(SendMessage(chat_id=chat_id, text=text, **kwargs))
+
+            async def send_chat_action(self, chat_id, action, **kwargs):
+                return await self(SendChatAction(chat_id=chat_id, action=action, **kwargs))
+
+        store = Store(60, checkpoint_ttl_minutes=90)
+        dp = Dispatcher(store=store, http=object(), cache={}, user_origins={2002: (46.48, 30.72)}, known_users={2002})
         prev_parent = bot.router.parent_router
         prev_admin_id = bot.config.ALLOWED_USER_ID
+        orig_render_events = bot.render_events_map
         bot.config.ALLOWED_USER_ID = 777
-        bot.USER_LABELS[2002] = "Алекс (@alex, id: 2002)"
+        bot.WAITING_SUPPORT_USERS.clear()
+        bot.SUPPORT_REPLY_TARGETS.clear()
         bot.router._parent_router = None
         dp.include_router(bot.router)
         mock_bot = MockBot()
+
+        async def fake_render_events(http, items, radius_m):
+            return b"\xff\xd8\xff\xe0fake-events-jpg"
+
+        bot.render_events_map = fake_render_events
         try:
             cases = [
-                (1, 2002, "Test", bot.BTN_EVENTS),
-                (2, 2002, "Test", bot.BTN_HELP),
-                (3, 2002, "Test", bot.BTN_ACTIVE_USERS),
-                (4, 777, "Admin", bot.BTN_HELP),
-                (5, 777, "Admin", bot.BTN_ACTIVE_USERS),
+                (1, 2002, "Test", bot.BTN_EVENTS, None),
+                (2, 2002, "Test", bot.BTN_HELP, None),
+                (3, 2002, "Test", "Не строится маршрут на Аркадию", None),
+                (4, 2002, "Test", bot.BTN_ACTIVE_USERS, None),
+                (5, 777, "Admin", "/start", None),
+                (6, 777, "Admin", bot.BTN_ACTIVE_USERS, None),
             ]
-            for idx, uid, name, text in cases:
+            for idx, uid, name, text, reply_to in cases:
                 upd = Update(
                     update_id=idx,
                     message=Message(
@@ -718,25 +753,71 @@ def test_bot_ui_and_menu():
                         chat=Chat(id=uid, type="private"),
                         from_user=User(id=uid, is_bot=False, first_name=name),
                         text=text,
+                        reply_to_message=reply_to,
                     ),
                 )
                 await dp.feed_update(mock_bot, upd)
+
+            forwarded_msg = Message(
+                message_id=sent[2].chat_id and 103,
+                date=datetime.datetime.now(),
+                chat=Chat(id=777, type="private"),
+                text=sent[2].text,
+            )
+            upd_reply = Update(
+                update_id=7,
+                message=Message(
+                    message_id=7,
+                    date=datetime.datetime.now(),
+                    chat=Chat(id=777, type="private"),
+                    from_user=User(id=777, is_bot=False, first_name="Admin"),
+                    text="Исправлено, попробуйте снова",
+                    reply_to_message=forwarded_msg,
+                ),
+            )
+            await dp.feed_update(mock_bot, upd_reply)
+
+            now = time.time()
+            store.add(Event(now - 75 * 60, 46.49, 30.73, "Блокпост 10 Апреля", "checkpoint"), now)
+            store.add(Event(now - 20 * 60, 46.47, 30.71, "Сегедская", "van"), now)
+            upd_events_with_data = Update(
+                update_id=8,
+                message=Message(
+                    message_id=8,
+                    date=datetime.datetime.now(),
+                    chat=Chat(id=2002, type="private"),
+                    from_user=User(id=2002, is_bot=False, first_name="Test"),
+                    text=bot.BTN_EVENTS,
+                ),
+            )
+            await dp.feed_update(mock_bot, upd_events_with_data)
         finally:
+            bot.render_events_map = orig_render_events
             bot.router._parent_router = prev_parent
             bot.config.ALLOWED_USER_ID = prev_admin_id
+            bot.WAITING_SUPPORT_USERS.clear()
+            bot.SUPPORT_REPLY_TARGETS.clear()
 
-        assert len(sent) == 5
         assert sent[0].text == "Активных отметок нет."
         assert sent[0].reply_markup == bot.MAIN_KEYBOARD
-        assert "Навигатор объезда" in sent[1].text
-        assert sent[1].parse_mode == "HTML"
+        assert sent[1].text == "Введите сообщение, оно отправится разработчику, и он вам ответит."
         assert sent[1].reply_markup == bot.MAIN_KEYBOARD
-        assert sent[2].text == "Эта кнопка доступна только администратору."
-        assert sent[2].reply_markup == bot.MAIN_KEYBOARD
-        assert sent[3].reply_markup == bot.ADMIN_KEYBOARD
-        assert "Активные пользователи (1):" in sent[4].text
-        assert "Test (id: 2002) 📍" in sent[4].text
-        assert sent[4].reply_markup == bot.ADMIN_KEYBOARD
+        assert sent[2].chat_id == 777
+        assert "📩 Сообщение в поддержку от пользователя:" in sent[2].text
+        assert "Test (id: 2002)" in sent[2].text
+        assert "Не строится маршрут на Аркадию" in sent[2].text
+        assert sent[3].chat_id == 2002 and "отправлено разработчику" in sent[3].text
+        assert sent[4].text == "Эта кнопка доступна только администратору."
+        assert "Навигатор объезда" in sent[5].text and sent[5].reply_markup == bot.ADMIN_KEYBOARD
+        assert "Активные пользователи (1):" in sent[6].text and "Test (id: 2002) 📍" in sent[6].text
+        assert sent[7].chat_id == 2002 and "💬 Ответ разработчика:" in sent[7].text
+        assert "Исправлено, попробуйте снова" in sent[7].text
+        assert sent[8].chat_id == 777 and sent[8].text == "✅ Ответ отправлен пользователю."
+        assert type(sent[9]).__name__ == "SendChatAction"
+        assert type(sent[10]).__name__ == "SendPhoto"
+        assert "Карта активных отметок" in sent[10].caption
+        assert type(sent[11]).__name__ == "SendMessage"
+        assert "Блокпост 10 Апреля" in sent[11].text and "Сегедская" in sent[11].text
 
     asyncio.run(verify_menu_buttons())
 

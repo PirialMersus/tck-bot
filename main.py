@@ -92,7 +92,7 @@ async def main():
         raise SystemExit("В GROUPS нет ни одной группы. Запусти list_groups.py и впиши id.")
 
     http = httpx.AsyncClient()
-    store = Store(config.TTL_MINUTES)
+    store = Store(config.TTL_MINUTES, checkpoint_ttl_minutes=90)
     cache: dict = {}
     sem = asyncio.Semaphore(3)
     user_origins: dict[int, tuple[float, float]] = {}
@@ -103,7 +103,7 @@ async def main():
     if not await tg.is_user_authorized():
         raise SystemExit("Сессия Telegram недействительна. Создай новую: python make_session.py")
     await tg.get_dialogs()
-    await warmup_history(tg, config.GROUPS, config.TTL_MINUTES, store, http, cache, sem)
+    await warmup_history(tg, config.GROUPS, max(config.TTL_MINUTES, 90), store, http, cache, sem)
 
     async def on_message(ev):
         await process_group_message(ev.raw_text or "", ev.message.date.timestamp(), store, http, cache, sem)

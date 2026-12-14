@@ -90,7 +90,7 @@ def _select_focus_points(origin, dest, result, events, radius_m: float) -> list[
     return pts
 
 
-def _choose_zoom_and_center(points: list[tuple[float, float]]) -> tuple[int, float, float]:
+def _choose_zoom_and_center(points: list[tuple[float, float]], max_zoom: int = 16) -> tuple[int, float, float]:
     min_lat = min(p[0] for p in points)
     max_lat = max(p[0] for p in points)
     min_lon = min(p[1] for p in points)
@@ -99,7 +99,7 @@ def _choose_zoom_and_center(points: list[tuple[float, float]]) -> tuple[int, flo
     usable_w = MAP_WIDTH - 80
     usable_h = MAP_HEIGHT - 136
 
-    for z in range(16, 10, -1):
+    for z in range(max_zoom, 10, -1):
         x1, y1 = _lat_lon_to_world_px(max_lat, min_lon, z)
         x2, y2 = _lat_lon_to_world_px(min_lat, max_lon, z)
         if (x2 - x1) <= usable_w and (y2 - y1) <= usable_h:
@@ -289,10 +289,33 @@ def _draw_event_marker(draw: ImageDraw.ImageDraw, x: float, y: float, kind: str,
     draw.text((x - tw / 2 - bbox[0], y - th / 2 - bbox[1]), code, font=symbol_font, fill=(255, 255, 255, 255))
 
 
-def _draw_hud(overlay: Image.Image, result, visible_events: list):
-    draw = ImageDraw.Draw(overlay)
+def _draw_hud_chrome(draw: ImageDraw.ImageDraw, status_title: str, detail: str, accent):
     title_font = _load_font(17, bold=True)
     sub_font = _load_font(13, bold=False)
+    draw.rounded_rectangle((14, 12, MAP_WIDTH - 14, 68), radius=12, fill=(15, 23, 42, 215))
+    draw.rounded_rectangle((14, 12, 22, 68), radius=4, fill=accent)
+    draw.text((34, 19), status_title, font=title_font, fill=(255, 255, 255, 255))
+    draw.text((34, 43), detail, font=sub_font, fill=(203, 213, 225, 255))
+    bar_y1 = MAP_HEIGHT - 46
+    draw.rounded_rectangle((14, bar_y1, MAP_WIDTH - 14, MAP_HEIGHT - 12), radius=10, fill=(15, 23, 42, 215))
+    return (bar_y1 + MAP_HEIGHT - 12) / 2
+
+
+def _draw_event_legend_items(draw: ImageDraw.ImageDraw, cursor_x: int, center_y: float, legend_font):
+    draw.ellipse((cursor_x, center_y - 7, cursor_x + 14, center_y + 7), fill=(220, 38, 38, 255), outline=(255, 255, 255, 240), width=1)
+    cursor_x += 20
+    tck_label = "ТЦК (бус/патруль)"
+    draw.text((cursor_x, center_y - 8), tck_label, font=legend_font, fill=(241, 245, 249, 255))
+    cursor_x += int(draw.textlength(tck_label, font=legend_font)) + 20
+
+    cx_bp = cursor_x + 7
+    draw.polygon([(cx_bp, center_y - 8), (cx_bp + 8, center_y), (cx_bp, center_y + 8), (cx_bp - 8, center_y)], fill=(126, 34, 206, 255), outline=(255, 255, 255, 240))
+    cursor_x += 21
+    draw.text((cursor_x, center_y - 8), "Блокпост", font=legend_font, fill=(241, 245, 249, 255))
+
+
+def _draw_hud(overlay: Image.Image, result, visible_events: list):
+    draw = ImageDraw.Draw(overlay)
     legend_font = _load_font(13, bold=False)
 
     km = result.route.distance_m / 1000.0
@@ -322,16 +345,8 @@ def _draw_hud(overlay: Image.Image, result, visible_events: list):
     if tck_count or cp_count:
         detail += f" • На карте: ТЦК {tck_count}, БП {cp_count}"
 
-    draw.rounded_rectangle((14, 12, MAP_WIDTH - 14, 68), radius=12, fill=(15, 23, 42, 215))
-    draw.rounded_rectangle((14, 12, 22, 68), radius=4, fill=accent)
-    draw.text((34, 19), status_title, font=title_font, fill=(255, 255, 255, 255))
-    draw.text((34, 43), detail, font=sub_font, fill=(203, 213, 225, 255))
-
-    bar_y1 = MAP_HEIGHT - 46
-    draw.rounded_rectangle((14, bar_y1, MAP_WIDTH - 14, MAP_HEIGHT - 12), radius=10, fill=(15, 23, 42, 215))
-
+    center_y = _draw_hud_chrome(draw, status_title, detail, accent)
     cursor_x = 28
-    center_y = (bar_y1 + MAP_HEIGHT - 12) / 2
 
     route_color = (22, 163, 74, 255) if not result.still else (217, 119, 6, 255)
     draw.line([(cursor_x, center_y), (cursor_x + 22, center_y)], fill=route_color, width=5)
@@ -347,16 +362,55 @@ def _draw_hud(overlay: Image.Image, result, visible_events: list):
         draw.text((cursor_x, center_y - 8), direct_label, font=legend_font, fill=(241, 245, 249, 255))
         cursor_x += int(draw.textlength(direct_label, font=legend_font)) + 20
 
-    draw.ellipse((cursor_x, center_y - 7, cursor_x + 14, center_y + 7), fill=(220, 38, 38, 255), outline=(255, 255, 255, 240), width=1)
-    cursor_x += 20
-    tck_label = "ТЦК (бус/патруль)"
-    draw.text((cursor_x, center_y - 8), tck_label, font=legend_font, fill=(241, 245, 249, 255))
-    cursor_x += int(draw.textlength(tck_label, font=legend_font)) + 20
+    _draw_event_legend_items(draw, cursor_x, center_y, legend_font)
 
-    cx_bp = cursor_x + 7
-    draw.polygon([(cx_bp, center_y - 8), (cx_bp + 8, center_y), (cx_bp, center_y + 8), (cx_bp - 8, center_y)], fill=(126, 34, 206, 255), outline=(255, 255, 255, 240))
-    cursor_x += 21
-    draw.text((cursor_x, center_y - 8), "Блокпост", font=legend_font, fill=(241, 245, 249, 255))
+
+def _draw_events_hud(overlay: Image.Image, events: list, visible_events: list):
+    draw = ImageDraw.Draw(overlay)
+    legend_font = _load_font(13, bold=False)
+    tck_count = sum(1 for e in events if e.kind != "checkpoint")
+    cp_count = sum(1 for e in events if e.kind == "checkpoint")
+    detail = f"На карте: {len(visible_events)} из {len(events)} • ТЦК (1 ч): {tck_count} • Блокпосты (1.5 ч): {cp_count}"
+    center_y = _draw_hud_chrome(draw, "АКТИВНЫЕ ОТМЕТКИ НА КАРТЕ", detail, (59, 130, 246, 255))
+    _draw_event_legend_items(draw, 28, center_y, legend_font)
+
+
+def _composite_event_zones(base: Image.Image, events, to_px, zoom: int, radius_m: float):
+    zones_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
+    zones_draw = ImageDraw.Draw(zones_layer)
+    visible_events = []
+    for ev in events:
+        ex, ey = to_px(ev.lat, ev.lon)
+        if -60 <= ex <= MAP_WIDTH + 60 and -60 <= ey <= MAP_HEIGHT + 60:
+            visible_events.append((ev, ex, ey))
+            r_px = max(16.0, min(140.0, _meters_to_px(radius_m, ev.lat, zoom)))
+            if ev.kind == "checkpoint":
+                fill_rgba = (147, 51, 234, 48)
+                edge_rgba = (126, 34, 206, 175)
+            else:
+                fill_rgba = (239, 68, 68, 46)
+                edge_rgba = (220, 38, 38, 165)
+            zones_draw.ellipse((ex - r_px, ey - r_px, ex + r_px, ey + r_px), fill=fill_rgba, outline=edge_rgba, width=2)
+    return Image.alpha_composite(base, zones_layer), visible_events
+
+
+def _draw_event_markers_and_labels(markers_draw: ImageDraw.ImageDraw, visible_events: list, occupied: list, symbol_font, label_font, now: float, label_limit: int = 12):
+    for _, ex, ey in visible_events:
+        occupied.append((int(ex - 15), int(ey - 15), int(ex + 15), int(ey + 15)))
+    for ev, ex, ey in visible_events:
+        _draw_event_marker(markers_draw, ex, ey, ev.kind, symbol_font)
+    for ev, ex, ey in visible_events[:label_limit]:
+        tag = "БП" if ev.kind == "checkpoint" else "ТЦК"
+        bg = (107, 33, 168, 230) if ev.kind == "checkpoint" else (185, 28, 28, 230)
+        text = f"{tag}: {_short_place(ev.place)} ({_age_label(ev.ts, now)})"
+        _place_pill_label(markers_draw, ex, ey, text, label_font, bg, occupied)
+
+
+def _encode_jpeg(base: Image.Image, overlay: Image.Image) -> bytes:
+    final_img = Image.alpha_composite(base, overlay).convert("RGB")
+    out = io.BytesIO()
+    final_img.save(out, format="JPEG", quality=88, optimize=True)
+    return out.getvalue()
 
 
 async def render_route_map(http, origin, dest, result, events, radius_m: float) -> bytes | None:
@@ -374,24 +428,7 @@ async def render_route_map(http, origin, dest, result, events, radius_m: float) 
             wx, wy = _lat_lon_to_world_px(lat, lon, zoom)
             return wx - top_left_wx, wy - top_left_wy
 
-        zones_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
-        zones_draw = ImageDraw.Draw(zones_layer)
-
-        visible_events = []
-        for ev in events:
-            ex, ey = to_px(ev.lat, ev.lon)
-            if -60 <= ex <= MAP_WIDTH + 60 and -60 <= ey <= MAP_HEIGHT + 60:
-                visible_events.append((ev, ex, ey))
-                r_px = max(16.0, min(140.0, _meters_to_px(radius_m, ev.lat, zoom)))
-                if ev.kind == "checkpoint":
-                    fill_rgba = (147, 51, 234, 48)
-                    edge_rgba = (126, 34, 206, 175)
-                else:
-                    fill_rgba = (239, 68, 68, 46)
-                    edge_rgba = (220, 38, 38, 165)
-                zones_draw.ellipse((ex - r_px, ey - r_px, ex + r_px, ey + r_px), fill=fill_rgba, outline=edge_rgba, width=2)
-
-        base = Image.alpha_composite(base, zones_layer)
+        base, visible_events = _composite_event_zones(base, events, to_px, zoom, radius_m)
 
         routes_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
         routes_draw = ImageDraw.Draw(routes_layer)
@@ -420,27 +457,46 @@ async def render_route_map(http, origin, dest, result, events, radius_m: float) 
             (int(ax - 16), int(ay - 16), int(ax + 16), int(ay + 16)),
             (int(bx - 16), int(by - 16), int(bx + 16), int(by + 16)),
         ]
-        for _, ex, ey in visible_events:
-            occupied.append((int(ex - 15), int(ey - 15), int(ex + 15), int(ey + 15)))
-
-        for ev, ex, ey in visible_events:
-            _draw_event_marker(markers_draw, ex, ey, ev.kind, symbol_font)
+        _draw_event_markers_and_labels(markers_draw, visible_events, occupied, symbol_font, label_font, now)
 
         _draw_endpoint_marker(markers_draw, ax, ay, "А", (37, 99, 235, 255), symbol_font)
         _draw_endpoint_marker(markers_draw, bx, by, "Б", (15, 23, 42, 255), symbol_font)
 
-        for ev, ex, ey in visible_events[:12]:
-            tag = "БП" if ev.kind == "checkpoint" else "ТЦК"
-            bg = (107, 33, 168, 230) if ev.kind == "checkpoint" else (185, 28, 28, 230)
-            text = f"{tag}: {_short_place(ev.place)} ({_age_label(ev.ts, now)})"
-            _place_pill_label(markers_draw, ex, ey, text, label_font, bg, occupied)
-
         _draw_hud(markers_layer, result, [ev for ev, _, _ in visible_events])
-        final_img = Image.alpha_composite(base, markers_layer).convert("RGB")
-
-        out = io.BytesIO()
-        final_img.save(out, format="JPEG", quality=88, optimize=True)
-        return out.getvalue()
+        return _encode_jpeg(base, markers_layer)
     except Exception as exc:
         log.warning("render_route_map failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+async def render_events_map(http, events, radius_m: float) -> bytes | None:
+    if not events or http is None:
+        return None
+    try:
+        points = [(ev.lat, ev.lon) for ev in events]
+        max_zoom = 14 if len(points) == 1 else 15
+        zoom, center_wx, center_wy = _choose_zoom_and_center(points, max_zoom=max_zoom)
+        top_left_wx = center_wx - MAP_WIDTH / 2.0
+        top_left_wy = center_wy - MAP_HEIGHT / 2.0
+
+        base = await _build_basemap(http, zoom, top_left_wx, top_left_wy)
+        if base is None:
+            return None
+
+        def to_px(lat: float, lon: float) -> tuple[float, float]:
+            wx, wy = _lat_lon_to_world_px(lat, lon, zoom)
+            return wx - top_left_wx, wy - top_left_wy
+
+        base, visible_events = _composite_event_zones(base, events, to_px, zoom, radius_m)
+
+        markers_layer = Image.new("RGBA", (MAP_WIDTH, MAP_HEIGHT), (0, 0, 0, 0))
+        markers_draw = ImageDraw.Draw(markers_layer)
+        symbol_font = _load_font(13, bold=True)
+        label_font = _load_font(11, bold=True)
+        _draw_event_markers_and_labels(markers_draw, visible_events, [], symbol_font, label_font, time.time(), label_limit=16)
+
+        _draw_events_hud(markers_layer, events, [ev for ev, _, _ in visible_events])
+        return _encode_jpeg(base, markers_layer)
+    except Exception as exc:
+        log.warning("render_events_map failed: %s: %s", type(exc).__name__, exc)
         return None
