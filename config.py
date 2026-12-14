@@ -47,6 +47,11 @@ AVOID_RADIUS_M = int(os.getenv("AVOID_RADIUS_M") or 350)
 # Лимит квоты считается в запросах, поэтому батч из 15 сообщений вместо
 # 15 одиночных запросов экономит дневной лимит примерно в 15 раз.
 GROUP_FLUSH_SECONDS = int(os.getenv("GROUP_FLUSH_SECONDS") or 120)
+# Сколько последних сообщений брать в warmup после (ре)старта. Деплой на
+# бесплатном Render стирает локальную БД, поэтому warmup — единственный
+# способ восстановить отметки. 80 сообщений в активном чате покрывают
+# лишь последние минуты, а окно восстановления — весь TTL (90 мин).
+WARMUP_LIMIT_PER_GROUP = int(os.getenv("WARMUP_LIMIT_PER_GROUP") or 400)
 GROUP_FLUSH_BATCH_SIZE = int(os.getenv("GROUP_FLUSH_BATCH_SIZE") or 15)
 WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 REQUIRE_WEBAPP_AUTH = _bool("REQUIRE_WEBAPP_AUTH", bool(BOT_TOKEN))

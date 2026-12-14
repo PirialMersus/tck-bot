@@ -972,6 +972,7 @@ async def main():
                 storage=storage,
                 msg_events=msg_events,
                 runtime_stats=runtime_stats,
+                limit_per_group=config.WARMUP_LIMIT_PER_GROUP,
             )
         )
 

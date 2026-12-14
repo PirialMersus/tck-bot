@@ -1176,6 +1176,8 @@ async def _send_events_overview(
 
     if not items:
         empty_text = "✅ Активных отметок нет."
+        if runtime_stats is not None and not runtime_stats.get("warmup_done", False):
+            empty_text += "\n⏳ Первичный разбор истории чата ещё идёт — нажмите «Обновить отметки» через минуту."
         if status_line:
             empty_text += f"\n\n{status_line}"
         await _safe_answer(
