@@ -104,6 +104,7 @@ def test_geo():
     assert min_dist_to_polyline_m(46.48, 30.70, [[30.70, 46.48], [30.70, 46.48]]) < 1
     pts = sample_points(line, 3)
     assert len(pts) == 3 and pts[0][1] < pts[1][1] < pts[2][1]
+    assert geo._ru_to_uk_query("улица Фонтанская дорога, 25Ж") == "вулиця Фонтанська дорога, 25Ж"
     assert sample_points([], 3) == []
     assert sample_points(line, 0) == []
     assert sample_points([[30.70, 46.48], [30.70, 46.48]], 3) == []

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+import re
 import time
 from bisect import bisect_left
 
@@ -85,6 +86,20 @@ def _in_city_bounds(lat: float, lon: float) -> bool:
     return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1500
 
 
+def _ru_to_uk_query(q: str) -> str:
+    s = q
+    s = re.sub(r"\b(?:улица|ул\.?)\b", "вулиця", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:переулок|пер\.?)\b", "провулок", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:площадь|пл\.?)\b", "площа", s, flags=re.IGNORECASE)
+    s = re.sub(r"цкая\b", "цька", s, flags=re.IGNORECASE)
+    s = re.sub(r"цкий\b", "цький", s, flags=re.IGNORECASE)
+    s = re.sub(r"ская\b", "ська", s, flags=re.IGNORECASE)
+    s = re.sub(r"ский\b", "ський", s, flags=re.IGNORECASE)
+    s = re.sub(r"ная\b", "на", s, flags=re.IGNORECASE)
+    s = re.sub(r"ный\b", "ний", s, flags=re.IGNORECASE)
+    return s
+
+
 async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
     global _last_nominatim_ts, _nominatim_blocked_until, _nominatim_last_block_code
     now = time.monotonic()
@@ -129,9 +144,7 @@ async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | No
     return (lat, lon, f.get("display_name", q)), ""
 
 
-async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
-    if not config.ORS_API_KEY:
-        return None, "Pelias: нет ключа"
+async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
     params = {
         "text": q,
         "focus.point.lat": config.CITY_LAT,
@@ -163,7 +176,21 @@ async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None,
     return None, "Pelias: не найдено точно"
 
 
-async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    if not config.ORS_API_KEY:
+        return None, "Pelias: нет ключа"
+    res, err = await _pelias_once(http, q)
+    if res is not None:
+        return res, ""
+    uk_q = _ru_to_uk_query(q)
+    if uk_q != q:
+        res_uk, _ = await _pelias_once(http, uk_q)
+        if res_uk is not None:
+            return res_uk, ""
+    return None, err
+
+
+async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
     params = {
         "SingleLine": q,
         "location": f"{config.CITY_LON},{config.CITY_LAT}",
@@ -194,6 +221,18 @@ async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None,
             continue
         return (lat, lon, cand.get("address") or q), ""
     return None, "ArcGIS: не найдено точно"
+
+
+async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    res, err = await _arcgis_once(http, q)
+    if res is not None:
+        return res, ""
+    uk_q = _ru_to_uk_query(q)
+    if uk_q != q:
+        res_uk, _ = await _arcgis_once(http, uk_q)
+        if res_uk is not None:
+            return res_uk, ""
+    return None, err
 
 
 async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:

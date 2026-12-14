@@ -97,7 +97,7 @@ async def normalize_place(place: str) -> str:
     )
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": 60},
+        "generationConfig": {"maxOutputTokens": 256, "thinkingConfig": {"thinkingBudget": 0}},
     }
     try:
         resp = await _get_client().post(url, params={"key": config.GEMINI_API_KEY}, json=payload)
@@ -105,7 +105,8 @@ async def normalize_place(place: str) -> str:
         data = resp.json()
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return "".join(p.get("text", "") for p in parts).strip()
-    except Exception:
+    except Exception as exc:
+        log.warning("normalize_place failed: %s", type(exc).__name__)
         return ""
 
 
@@ -119,8 +120,9 @@ async def extract_route_points(text: str) -> tuple[str, str] | None:
     payload = {
         "contents": [{"role": "user", "parts": [{"text": f"{prompt}\n\nЗапрос: {text[:300]}"}]}],
         "generationConfig": {
-            "maxOutputTokens": 120,
+            "maxOutputTokens": 256,
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     try:
