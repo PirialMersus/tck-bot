@@ -118,29 +118,51 @@ def test_geocode():
 
     class FakeHttp:
         def __init__(self):
-            self.calls = 0
+            self.nom_calls = 0
+            self.photon_calls = 0
 
         async def get(self, url, params=None, headers=None, timeout=15):
-            self.calls += 1
             q = params["q"]
-            if "пусто" in q:
-                return FakeResp(200, [])
-            if "ошибка" in q:
-                return FakeResp(500, [])
-            if "далеко" in q:
-                return FakeResp(200, [{"lat": "50.45", "lon": "30.52", "display_name": "Київ"}])
-            return FakeResp(200, [{"lat": "46.44", "lon": "30.74", "display_name": "Фонтанська дорога, Одеса"}])
+            if "nominatim" in url:
+                self.nom_calls += 1
+                if "фолбэк" in q or "ошибка429" in q:
+                    return FakeResp(429, [])
+                if "пусто" in q:
+                    return FakeResp(200, [])
+                if "далеко" in q:
+                    return FakeResp(200, [{"lat": "50.45", "lon": "30.52", "display_name": "Київ"}])
+                return FakeResp(200, [{"lat": "46.44", "lon": "30.74", "display_name": "Фонтанська дорога, Одеса"}])
+            self.photon_calls += 1
+            if "фолбэк" in q:
+                return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.7608, 46.4318]}, "properties": {"name": "Аркадія", "city": "Одеса"}}]})
+            if "ошибка429" in q:
+                return FakeResp(200, {"features": []})
+            return FakeResp(503, {})
 
-    http = FakeHttp()
-    cache = {}
-    assert asyncio.run(geo.geocode(http, "", cache)) is None
-    res1 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
-    assert res1 is not None and abs(res1[0] - 46.44) < 0.001
-    res2 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
-    assert res2 == res1 and http.calls == 1
-    assert asyncio.run(geo.geocode(http, "пусто", cache)) is None
-    assert asyncio.run(geo.geocode(http, "ошибка", cache)) is None
-    assert asyncio.run(geo.geocode(http, "далеко", cache)) is None
+    orig_sleep = asyncio.sleep
+    try:
+        async def fast_sleep(_sec):
+            return None
+
+        asyncio.sleep = fast_sleep
+        http = FakeHttp()
+        cache = {}
+        assert asyncio.run(geo.geocode(http, "", cache)) is None
+        res1 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
+        assert res1 is not None and abs(res1[0] - 46.44) < 0.001
+        res2 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
+        assert res2 == res1 and http.nom_calls == 1
+
+        res_fb, err_fb = asyncio.run(geo.geocode_detailed(http, "фолбэк", cache))
+        assert res_fb is not None and abs(res_fb[0] - 46.4318) < 0.001 and err_fb == ""
+
+        res_err, reason = asyncio.run(geo.geocode_detailed(http, "ошибка429", cache))
+        assert res_err is None and "Nominatim: HTTP 429" in reason and "Photon: пусто" in reason
+
+        res_far, reason_far = asyncio.run(geo.geocode_detailed(http, "далеко", cache))
+        assert res_far is None and "Nominatim: далеко от города" in reason_far and "Photon: HTTP 503" in reason_far
+    finally:
+        asyncio.sleep = orig_sleep
 
 
 def test_store():
@@ -372,7 +394,7 @@ def test_warmup_history():
 
 
 def test_bot_commands_and_modes():
-    orig_geocode = bot.geocode
+    orig_geocode = bot.geocode_detailed
     orig_normalize = bot.normalize_place
     orig_extract_pts = bot.extract_route_points
     orig_build_route = bot.build_route
@@ -416,13 +438,13 @@ def test_bot_commands_and_modes():
         assert user_origins[3003] == (46.4800, 30.7100)
         assert len(tg_bot.sent_messages) == 2
 
-        async def fake_geocode(http, place, cache):
+        async def fake_geocode_detailed(http, place, cache):
             p = place.lower()
             if "фонтан" in p:
-                return (46.4285, 30.7445, "Фонтанська дорога, 25Ж")
+                return (46.4285, 30.7445, "Фонтанська дорога, 25Ж"), ""
             if "стадіум" in p or "стадиум" in p or "fitness" in p:
-                return (46.4623, 30.7501, "Фітнес Стадіум")
-            return None
+                return (46.4623, 30.7501, "Фітнес Стадіум"), ""
+            return None, "Nominatim: HTTP 429; Photon: пусто"
 
         async def fake_normalize(place):
             return "Fitness Stadium" if "спорт" in place.lower() else ""
@@ -444,7 +466,7 @@ def test_bot_commands_and_modes():
         async def fake_render_ok(http, origin, dest, res, events, radius_m):
             return b"\x89PNG\r\n\x1a\nfake"
 
-        bot.geocode = fake_geocode
+        bot.geocode_detailed = fake_geocode_detailed
         bot.normalize_place = fake_normalize
         bot.extract_route_points = fake_extract_pts
         bot.build_route = fake_build_clean
@@ -475,6 +497,7 @@ def test_bot_commands_and_modes():
         m_missing = FakeMessage("куда-то туда -> никуда", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_missing, store, None, {}, user_origins, known_users))
         assert "Не нашёл:" in m_missing.answers[-1][0]
+        assert "Nominatim: HTTP 429; Photon: пусто" in m_missing.answers[-1][0]
         assert m_missing.status_messages[0].deleted is True
 
         async def fake_build_err(http, origin, dest, events):
@@ -556,7 +579,7 @@ def test_bot_commands_and_modes():
         assert 3003 not in user_origins and 3003 not in known_users
         assert "заблокировал бота" in blocked_bot.sent_messages[-1][1]
     finally:
-        bot.geocode = orig_geocode
+        bot.geocode_detailed = orig_geocode
         bot.normalize_place = orig_normalize
         bot.extract_route_points = orig_extract_pts
         bot.build_route = orig_build_route

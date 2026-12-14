@@ -10,7 +10,7 @@ from aiogram.types import BufferedInputFile, ChatMemberUpdated, Message
 
 import config
 from extract import extract_route_points, normalize_place
-from geo import geocode, min_dist_to_polyline_m, sample_points
+from geo import geocode_detailed, min_dist_to_polyline_m, sample_points
 from map_render import render_route_map
 from routing import RouteError, build_route
 
@@ -246,14 +246,16 @@ async def on_location(message: Message, user_origins: dict, known_users: set):
 
 
 async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
-    pos = await geocode(http, place, cache)
+    pos, err1 = await geocode_detailed(http, place, cache)
     if pos:
         return pos, place
     normalized = await normalize_place(place)
     if normalized and normalized != place:
-        pos = await geocode(http, normalized, cache)
-        return pos, f"{place} -> {normalized}"
-    return None, f"{place} (Gemini: '{normalized}')"
+        pos, err2 = await geocode_detailed(http, normalized, cache)
+        if pos:
+            return pos, f"{place} -> {normalized}"
+        return None, f"{place} -> {normalized} ({err2})"
+    return None, f"{place} ({err1}; Gemini: '{normalized or 'пусто'}')"
 
 
 @router.message(F.text & ~F.text.startswith("/"))

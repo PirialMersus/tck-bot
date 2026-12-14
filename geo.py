@@ -1,11 +1,20 @@
-"""Геометрия и геокодинг (OpenRouteService / Pelias)."""
+import asyncio
+import logging
 import math
+import time
 from bisect import bisect_left
 
 import config
 
+log = logging.getLogger("geo")
+
 EARTH_R = 6371008.8
 GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+PHOTON_URL = "https://photon.komoot.io/api/"
+USER_AGENT = "OdesaRouteBot/1.0 (personal-telegram-bot)"
+
+_nominatim_lock = asyncio.Lock()
+_last_nominatim_ts = 0.0
 
 
 def haversine_m(lat1, lon1, lat2, lon2) -> float:
@@ -17,7 +26,6 @@ def haversine_m(lat1, lon1, lat2, lon2) -> float:
 
 
 def circle_ring(lat, lon, radius_m, n=16):
-    """Замкнутое кольцо [[lon, lat], ...] — многоугольник, приближающий круг."""
     ring = []
     kx = 111320 * math.cos(math.radians(lat))
     for i in range(n):
@@ -40,7 +48,6 @@ def _point_segment_m(plat, plon, alat, alon, blat, blon) -> float:
 
 
 def min_dist_to_polyline_m(lat, lon, coords) -> float:
-    """Расстояние от точки до ломаной; coords = [[lon, lat], ...]."""
     best = float("inf")
     for (lo1, la1), (lo2, la2) in zip(coords, coords[1:]):
         best = min(best, _point_segment_m(lat, lon, la1, lo1, la2, lo2))
@@ -48,7 +55,6 @@ def min_dist_to_polyline_m(lat, lon, coords) -> float:
 
 
 def sample_points(coords, n):
-    """n точек вдоль маршрута через равные расстояния (без концов) -> [(lat, lon)]."""
     if len(coords) < 2 or n <= 0:
         return []
     cum = [0.0]
@@ -68,16 +74,12 @@ def sample_points(coords, n):
     return out
 
 
-async def geocode(http, text, cache):
-    """Возвращает (lat, lon, label) или None. Ищет рядом с городом."""
-    q = (text or "").strip()
-    if not q:
-        return None
-    if config.CITY_NAME.lower() not in q.lower():
-        q = f"{q}, {config.CITY_NAME}"
-    key = q.lower()
-    if key in cache:
-        return cache[key]
+def _in_city_bounds(lat: float, lon: float) -> bool:
+    return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1500
+
+
+async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    global _last_nominatim_ts
     dlat = config.CITY_RADIUS_KM / 111.0
     dlon = config.CITY_RADIUS_KM / (111.0 * math.cos(math.radians(config.CITY_LAT)))
     params = {
@@ -88,23 +90,88 @@ async def geocode(http, text, cache):
         "viewbox": f"{config.CITY_LON - dlon},{config.CITY_LAT + dlat},{config.CITY_LON + dlon},{config.CITY_LAT - dlat}",
         "bounded": 1,
     }
-    headers = {"User-Agent": "route-bot/1.0"}
+    headers = {"User-Agent": USER_AGENT}
     try:
-        r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=15)
+        async with _nominatim_lock:
+            wait = 1.05 - (time.monotonic() - _last_nominatim_ts)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=15)
+            _last_nominatim_ts = time.monotonic()
         if r.status_code != 200:
-            return None
+            return None, f"Nominatim: HTTP {r.status_code}"
         feats = r.json() or []
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, f"Nominatim: {type(exc).__name__}"
     if not feats:
-        return None
+        return None, "Nominatim: пусто"
     f = min(
         feats,
         key=lambda item: haversine_m(float(item["lat"]), float(item["lon"]), config.CITY_LAT, config.CITY_LON),
     )
     lat, lon = float(f["lat"]), float(f["lon"])
-    if haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) > config.CITY_RADIUS_KM * 1500:
-        return None
-    result = (lat, lon, f.get("display_name", q))
-    cache[key] = result
-    return result
+    if not _in_city_bounds(lat, lon):
+        return None, "Nominatim: далеко от города"
+    return (lat, lon, f.get("display_name", q)), ""
+
+
+async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    params = {
+        "q": q,
+        "lat": config.CITY_LAT,
+        "lon": config.CITY_LON,
+        "limit": 5,
+    }
+    headers = {"User-Agent": USER_AGENT}
+    try:
+        r = await http.get(PHOTON_URL, params=params, headers=headers, timeout=12)
+        if r.status_code != 200:
+            return None, f"Photon: HTTP {r.status_code}"
+        data = r.json() or {}
+        feats = data.get("features") or []
+    except Exception as exc:
+        return None, f"Photon: {type(exc).__name__}"
+    if not feats:
+        return None, "Photon: пусто"
+    for feat in feats:
+        coords = (feat.get("geometry") or {}).get("coordinates") or []
+        if len(coords) < 2:
+            continue
+        lon, lat = float(coords[0]), float(coords[1])
+        if not _in_city_bounds(lat, lon):
+            continue
+        props = feat.get("properties") or {}
+        label_parts = [props.get("name"), props.get("street"), props.get("housenumber"), props.get("city")]
+        label = ", ".join(str(p) for p in label_parts if p) or q
+        return (lat, lon, label), ""
+    return None, "Photon: далеко от города"
+
+
+async def geocode_detailed(http, text, cache) -> tuple[tuple[float, float, str] | None, str]:
+    q = (text or "").strip()
+    if not q:
+        return None, "пустой запрос"
+    if config.CITY_NAME.lower() not in q.lower():
+        q = f"{q}, {config.CITY_NAME}"
+    key = q.lower()
+    if key in cache:
+        return cache[key], ""
+
+    res, err_nom = await _nominatim_search(http, q)
+    if res is not None:
+        cache[key] = res
+        return res, ""
+
+    res_ph, err_ph = await _photon_search(http, q)
+    if res_ph is not None:
+        cache[key] = res_ph
+        return res_ph, ""
+
+    reason = f"{err_nom}; {err_ph}"
+    log.warning("geocode failed for %r: %s", q, reason)
+    return None, reason
+
+
+async def geocode(http, text, cache):
+    res, _ = await geocode_detailed(http, text, cache)
+    return res
