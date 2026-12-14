@@ -114,6 +114,17 @@ def test_geo():
     assert not geo._place_type_matches("парк Шевченко", "Шевченко, Odesa")
     assert not geo._place_type_matches("парк Шевченко", "Савіцький парк, Odesa")
     assert geo._place_type_matches("парк Шевченко", "Парк Шевченка, Odesa")
+    assert not geo._place_type_matches("Потёмкинская лестница", "Мир лестниц и дверей, Одеса")
+    assert not geo._place_type_matches("Одесская киностудия", "Друга Одеська Церква, Одеса")
+    assert not geo._place_type_matches("памятник Дюку", "Пам'ятник князю Воронцов, Одеса")
+    assert not geo._place_type_matches("Городской сад", "Дюківський сад, Одеса")
+    assert geo._apply_landmark_alias("ЖД Вокзал") == "Привокзальна площа, 2"
+    assert geo._apply_landmark_alias("10 Апреля") == "Площа Десятого Квітня, проспект Шевченка"
+    assert geo._apply_landmark_alias("парк Победы") == "Дендропарк Перемоги"
+    assert geo._apply_landmark_alias("Оперного театра") == "Одеський національний академічний театр опери та балету"
+    assert geo._apply_landmark_alias("отрада") == "пляж Відрада"
+    assert not geo._in_city_bounds(46.197, 30.342)
+    assert geo._in_city_bounds(46.622, 31.100)
     assert sample_points([], 3) == []
     assert sample_points(line, 0) == []
     assert sample_points([[30.70, 46.48], [30.70, 46.48]], 3) == []
@@ -146,7 +157,8 @@ def test_geocode():
                 if "пелиас" in q:
                     return FakeResp(200, {"features": [
                         {"geometry": {"coordinates": [30.72, 46.46]}, "properties": {"layer": "locality", "label": "Odesa"}},
-                        {"geometry": {"coordinates": [30.7665, 46.4270]}, "properties": {"layer": "venue", "label": "Пляж Аркадия"}},
+                        {"geometry": {"coordinates": [30.71, 46.45]}, "properties": {"layer": "venue", "label": "Чужой объект"}},
+                        {"geometry": {"coordinates": [30.7665, 46.4270]}, "properties": {"layer": "venue", "label": "Пляж пелиас Аркадия"}},
                     ]})
                 return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.72, 46.46]}, "properties": {"layer": "locality", "label": "Odesa"}}]})
             if "arcgis" in url:
@@ -154,12 +166,12 @@ def test_geocode():
                 if "аркгис" in q:
                     return FakeResp(200, {"candidates": [
                         {"score": 73, "attributes": {"Addr_type": "Locality"}, "location": {"x": 30.70, "y": 46.47}, "address": "Одеса"},
-                        {"score": 91.5, "attributes": {"Addr_type": "PointAddress"}, "location": {"x": 30.7433, "y": 46.4516}, "address": "Сегедська, 6"},
+                        {"score": 91.5, "attributes": {"Addr_type": "PointAddress"}, "location": {"x": 30.7433, "y": 46.4516}, "address": "Аркгис Сегедська, 6"},
                     ]})
                 return FakeResp(200, {"candidates": [{"score": 73, "attributes": {"Addr_type": "Locality"}, "location": {"x": 30.70, "y": 46.47}, "address": "Одеса"}]})
             q = params["q"]
             if "фолбэк" in q:
-                return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.7608, 46.4318]}, "properties": {"name": "Аркадія", "city": "Одеса"}}]})
+                return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.7608, 46.4318]}, "properties": {"name": "Фолбэк Аркадія", "city": "Одеса"}}]})
             if "ошибка629" in q:
                 return FakeResp(200, {"features": []})
             return FakeResp(503, {})

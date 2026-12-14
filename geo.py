@@ -24,13 +24,26 @@ CASE_NORMALIZATIONS = (
     (r"\bсквер[ауе]?\b", "сквер"),
     (r"\bпривоз[ауе]?\b", "Привоз"),
     (r"\bвокзал[ауе]?\b", "вокзал"),
+    (r"\bморвокзал[ауе]?\b", "морвокзал"),
+    (r"\bаэропорт[ауе]?\b", "аэропорт"),
     (r"\bстадион[ауе]?\b", "стадион"),
     (r"\bрын(?:ок|ка|ку|ке)\b", "рынок"),
     (r"\bпляж[ауе]?\b", "пляж"),
     (r"\bмост[ауе]?\b", "мост"),
+    (r"\bлестниц[ыуе]\b", "лестница"),
+    (r"\bкиностуди[ию]\b", "киностудия"),
+    (r"\bдвор(ец|ца|цу|це)\b", "дворец"),
+    (r"\bтеатр[ауе]?\b", "театр"),
+    (r"\bсад[ауе]?\b", "сад"),
+    (r"\bпассаж[ауе]?\b", "пассаж"),
+    (r"\bдюк[ауе]?\b", "Дюк"),
     (r"\bаркади[ию]\b", "Аркадия"),
+    (r"\bланжерон[ауе]?\b", "Ланжерон"),
+    (r"\bотрад[ыуе]\b", "Отрада"),
+    (r"\bлузановк[иуе]\b", "Лузановка"),
     (r"\bмолдаванк[иуе]\b", "Молдаванка"),
     (r"\bпересып[иь]\b", "Пересыпь"),
+    (r"\bсоборк[иуе]\b", "Соборка"),
     (r"\bулиц[ыуе]\b", "улица"),
     (r"\bпереул(?:ок|ка|ку|ке)\b", "переулок"),
     (r"\bпроспект[ауе]?\b", "проспект"),
@@ -38,6 +51,91 @@ CASE_NORMALIZATIONS = (
     (r"\bплощад[иь]\b", "площадь"),
     (r"\bдорог[иуе]\b", "дорога"),
 )
+
+ODESSA_LANDMARKS = {
+    "потемкинская лестница": "Потьомкінські сходи",
+    "потёмкинская лестница": "Потьомкінські сходи",
+    "потемкинская": "Потьомкінські сходи",
+    "потёмкинская": "Потьомкінські сходи",
+    "дюк": "Пам'ятник Дюку де Рішельє",
+    "памятник дюк": "Пам'ятник Дюку де Рішельє",
+    "городской сад": "Міський сад",
+    "горсад": "Міський сад",
+    "оперный театр": "Одеський національний академічний театр опери та балету",
+    "оперного театра": "Одеський національний академічний театр опери та балету",
+    "оперный": "Одеський національний академічний театр опери та балету",
+    "одесская киностудия": "Одеська кіностудія, Французький бульвар, 33",
+    "киностудия": "Одеська кіностудія, Французький бульвар, 33",
+    "жд вокзал": "Привокзальна площа, 2",
+    "железнодорожный вокзал": "Привокзальна площа, 2",
+    "одесса главная": "Привокзальна площа, 2",
+    "морвокзал": "Морський вокзал, Приморська, 6",
+    "морской вокзал": "Морський вокзал, Приморська, 6",
+    "10 апреля": "Площа Десятого Квітня, проспект Шевченка",
+    "площадь 10 апреля": "Площа Десятого Квітня, проспект Шевченка",
+    "парк победы": "Дендропарк Перемоги",
+    "парк шевченко": "Парк Шевченка",
+    "парк горького": "Парк Горького, Космонавтів",
+    "парк марка твена": "Парк Горького, Космонавтів",
+    "греческий парк": "Грецький парк",
+    "стамбульский парк": "Стамбульський парк",
+    "ланжерон": "Пляж Ланжерон",
+    "пляж ланжерон": "Пляж Ланжерон",
+    "отрада": "пляж Відрада",
+    "пляж отрада": "пляж Відрада",
+    "соборка": "Соборна площа",
+    "соборная площадь": "Соборна площа",
+    "пересыпский мост": "Пересипський міст",
+    "аэропорт": "Аеропорт Одеса",
+    "поскот": "Селище Котовського",
+    "поселок котовского": "Селище Котовського",
+    "посёлок котовского": "Селище Котовського",
+}
+
+QUERY_GENERIC_WORDS = {
+    "одеса",
+    "одесса",
+    "odesa",
+    "odessa",
+    "одесская",
+    "одесский",
+    "одеська",
+    "одеський",
+    "город",
+    "улица",
+    "вулиця",
+    "переулок",
+    "провулок",
+    "проспект",
+    "бульвар",
+    "площадь",
+    "площа",
+    "дорога",
+    "проезд",
+    "линия",
+    "памятник",
+    "пам",
+    "имени",
+    "імені",
+    "им",
+    "ім",
+    "парк",
+    "сквер",
+    "вокзал",
+    "стадион",
+    "стадіон",
+    "пляж",
+    "мост",
+    "міст",
+    "театр",
+    "лестница",
+    "сходи",
+    "рынок",
+    "ринок",
+    "сад",
+    "дворец",
+    "палац",
+}
 
 PLACE_TYPE_GROUPS = (
     ({"парк", "парка", "парку", "парке"}, ("парк", "park")),
@@ -113,7 +211,7 @@ def sample_points(coords, n):
 
 
 def _in_city_bounds(lat: float, lon: float) -> bool:
-    return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1500
+    return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1000
 
 
 def _normalize_ru_cases(q: str) -> str:
@@ -121,6 +219,18 @@ def _normalize_ru_cases(q: str) -> str:
     for pattern, repl in CASE_NORMALIZATIONS:
         s = re.sub(pattern, repl, s, flags=re.IGNORECASE)
     return s
+
+
+def _apply_landmark_alias(q: str) -> str:
+    if config.CITY_NAME.lower() not in {"одеса", "одесса", "odesa"}:
+        return q
+    clean = " ".join(q.split())
+    stripped = re.sub(r",?\s*(?:одеса|одесса|odesa)\s*$", "", clean, flags=re.IGNORECASE).strip()
+    uk_like = stripped.replace("ё", "е")
+    for key in (stripped.lower(), uk_like.lower()):
+        if key in ODESSA_LANDMARKS:
+            return ODESSA_LANDMARKS[key]
+    return q
 
 
 def _fold_cyrillic(text: str) -> str:
@@ -139,23 +249,12 @@ def _place_type_matches(query: str, label: str) -> bool:
             if not any(term in low_label for term in required_terms):
                 return False
             matched_triggers |= hit
-    if matched_triggers:
-        stop = matched_triggers | {
-            config.CITY_NAME.lower(),
-            "одеса",
-            "одесса",
-            "odesa",
-            "odessa",
-            "им",
-            "ім",
-            "имени",
-            "імені",
-        }
-        core_words = [t for t in tokens if len(t) >= 4 and not t.isdigit() and t not in stop]
-        if core_words:
-            folded_label = _fold_cyrillic(low_label)
-            if not any(_fold_cyrillic(w)[:4] in folded_label for w in core_words):
-                return False
+    stop = matched_triggers | QUERY_GENERIC_WORDS
+    core_words = [t for t in tokens if len(t) >= 4 and not t.isdigit() and t not in stop]
+    if core_words:
+        folded_label = _fold_cyrillic(low_label)
+        if not any(_fold_cyrillic(w)[:4] in folded_label for w in core_words):
+            return False
     return True
 
 
@@ -164,11 +263,16 @@ def _ru_to_uk_query(q: str) -> str:
     s = re.sub(r"\b(?:улица|ул\.?)\b", "вулиця", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:переулок|пер\.?)\b", "провулок", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:площадь|пл\.?)\b", "площа", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bмост\b", "міст", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bлестница\b", "сходи", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bкиностудия\b", "кіностудія", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bапреля\b", "Квітня", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bпобеды\b", "Перемоги", s, flags=re.IGNORECASE)
     s = re.sub(r"\bШевченко\b", "Шевченка", s, flags=re.IGNORECASE)
     s = re.sub(r"\bФранко\b", "Франка", s, flags=re.IGNORECASE)
-    s = re.sub(r"цк(?:ая|ой|ую)\b", "цька", s, flags=re.IGNORECASE)
+    s = re.sub(r"цк(?:ая|ой|ую|ого)\b", "цька", s, flags=re.IGNORECASE)
     s = re.sub(r"цкий\b", "цький", s, flags=re.IGNORECASE)
-    s = re.sub(r"ск(?:ая|ой|ую)\b", "ська", s, flags=re.IGNORECASE)
+    s = re.sub(r"ск(?:ая|ой|ую|ого)\b", "ська", s, flags=re.IGNORECASE)
     s = re.sub(r"ский\b", "ський", s, flags=re.IGNORECASE)
     s = re.sub(r"н(?:ая|ую)\b", "на", s, flags=re.IGNORECASE)
     s = re.sub(r"ный\b", "ний", s, flags=re.IGNORECASE)
@@ -366,7 +470,7 @@ async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None,
 
 
 async def geocode_detailed(http, text, cache) -> tuple[tuple[float, float, str] | None, str]:
-    q = _normalize_ru_cases((text or "").strip())
+    q = _apply_landmark_alias(_normalize_ru_cases((text or "").strip()))
     if not q:
         return None, "пустой запрос"
     if config.CITY_NAME.lower() not in q.lower():
