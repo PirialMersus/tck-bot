@@ -58,11 +58,8 @@ async def _osrm_points(http, points: list[tuple[float, float]], alternatives: bo
     return [Route(rt["distance"], rt["duration"], rt["geometry"]["coordinates"]) for rt in routes]
 
 
-async def _ors_avoid_route(http, origin, dest, events, radius_m: float) -> Route | None:
-    if not config.ORS_API_KEY:
-        return None
-    polygons = _build_avoid_polygons(origin, dest, events, radius_m)
-    if not polygons:
+async def _ors_post_avoid(http, origin, dest, polygons: list) -> Route | None:
+    if not config.ORS_API_KEY or not polygons:
         return None
     body = {
         "coordinates": [[origin[1], origin[0]], [dest[1], dest[0]]],
@@ -94,79 +91,204 @@ async def _ors_avoid_route(http, origin, dest, events, radius_m: float) -> Route
         return None
 
 
-def _build_avoid_polygons(origin, dest, events, radius_m: float) -> list:
+def _build_avoid_polygons(
+    origin,
+    dest,
+    events,
+    radius_m: float,
+    endpoint_radius_m: float | None = None,
+    endpoint_zone_m: float = 0.0,
+) -> list:
     mid_lat = (origin[0] + dest[0]) / 2
     mid_lon = (origin[1] + dest[1]) / 2
     ordered = sorted(events, key=lambda e: haversine_m(mid_lat, mid_lon, e.lat, e.lon))
     polygons = []
     for e in ordered[:40]:
-        if haversine_m(origin[0], origin[1], e.lat, e.lon) <= radius_m + 35:
+        d_orig = haversine_m(origin[0], origin[1], e.lat, e.lon)
+        d_dest = haversine_m(dest[0], dest[1], e.lat, e.lon)
+        r = radius_m
+        if endpoint_radius_m is not None and min(d_orig, d_dest) <= endpoint_zone_m:
+            r = endpoint_radius_m
+        if d_orig <= r + 35 or d_dest <= r + 35:
             continue
-        if haversine_m(dest[0], dest[1], e.lat, e.lon) <= radius_m + 35:
-            continue
-        polygons.append([circle_ring(e.lat, e.lon, radius_m)])
+        polygons.append([circle_ring(e.lat, e.lon, r)])
     return polygons
 
 
-def _candidate_via_points(origin, dest, hits, all_events, radius_m: float) -> list[tuple[float, float]]:
-    if not hits:
-        return []
-    ref_lat = origin[0]
+async def _ors_avoid_route(http, origin, dest, events, radius_m: float, hits=None) -> Route | None:
+    if not config.ORS_API_KEY or not events:
+        return None
+    polygons = _build_avoid_polygons(origin, dest, events, radius_m)
+    if polygons:
+        route = await _ors_post_avoid(http, origin, dest, polygons)
+        if route is not None:
+            return route
+
+    end_r = max(120.0, radius_m * 0.55)
+    zone_m = max(radius_m * 3.5, 1100.0)
+    adaptive_polys = _build_avoid_polygons(origin, dest, events, radius_m, endpoint_radius_m=end_r, endpoint_zone_m=zone_m)
+    if adaptive_polys:
+        route = await _ors_post_avoid(http, origin, dest, adaptive_polys)
+        if route is not None:
+            return route
+
+    shrunk_polys = _build_avoid_polygons(origin, dest, events, end_r)
+    if shrunk_polys:
+        route = await _ors_post_avoid(http, origin, dest, shrunk_polys)
+        if route is not None:
+            return route
+
+    if hits and len(hits) > 1:
+        for skipped in hits[:4]:
+            subset = [e for e in events if e is not skipped]
+            sub_polys = _build_avoid_polygons(origin, dest, subset, radius_m)
+            if sub_polys:
+                route = await _ors_post_avoid(http, origin, dest, sub_polys)
+                if route is not None:
+                    return route
+    return None
+
+
+def _local_tangent(coords: list, lat: float, lon: float, fallback_dx: float, fallback_dy: float) -> tuple[float, float]:
+    kx = 111320.0 * math.cos(math.radians(lat))
+    ky = 110540.0
+    best_dist = float("inf")
+    best_vec = (fallback_dx, fallback_dy)
+    for (lo1, la1), (lo2, la2) in zip(coords, coords[1:]):
+        mx = ((lo1 + lo2) * 0.5 - lon) * kx
+        my = ((la1 + la2) * 0.5 - lat) * ky
+        d = math.hypot(mx, my)
+        if d < best_dist:
+            vx = (lo2 - lo1) * kx
+            vy = (la2 - la1) * ky
+            if math.hypot(vx, vy) > 1.0:
+                best_dist = d
+                best_vec = (vx, vy)
+    return best_vec
+
+
+def _candidate_via_points_for_hit(origin, dest, current_coords: list, target, all_events, radius_m: float) -> list[tuple[float, float]]:
+    ref_lat = target.lat
     kx = 111320.0 * math.cos(math.radians(ref_lat))
     ky = 110540.0
-    dx = (dest[1] - origin[1]) * kx
-    dy = (dest[0] - origin[0]) * ky
-    norm = math.hypot(dx, dy)
+    fdx = (dest[1] - origin[1]) * kx
+    fdy = (dest[0] - origin[0]) * ky
+    vx, vy = _local_tangent(current_coords, target.lat, target.lon, fdx, fdy)
+    norm = math.hypot(vx, vy)
     if norm < 1.0:
         px, py = 1.0, 0.0
     else:
-        px, py = -dy / norm, dx / norm
-
-    targets = [hits[0]]
-    if len(hits) > 1:
-        avg_lat = sum(e.lat for e in hits) / len(hits)
-        avg_lon = sum(e.lon for e in hits) / len(hits)
-        targets.append(type("Anchor", (), {"lat": avg_lat, "lon": avg_lon})())
+        px, py = -vy / norm, vx / norm
 
     candidates = []
-    for anchor in targets:
-        for scale in (1.9, 3.4):
-            offset = radius_m * scale
-            for sign in (1.0, -1.0):
-                cand_lat = anchor.lat + (sign * py * offset) / ky
-                cand_lon = anchor.lon + (sign * px * offset) / kx
-                if any(haversine_m(cand_lat, cand_lon, ev.lat, ev.lon) <= radius_m * 0.9 for ev in all_events):
-                    continue
-                candidates.append((cand_lat, cand_lon))
-    return candidates[:6]
+    for scale in (2.0, 3.6, 5.2):
+        offset = radius_m * scale
+        for sign in (1.0, -1.0):
+            cand_lat = target.lat + (sign * py * offset) / ky
+            cand_lon = target.lon + (sign * px * offset) / kx
+            if any(haversine_m(cand_lat, cand_lon, ev.lat, ev.lon) <= radius_m * 0.9 for ev in all_events):
+                continue
+            candidates.append((cand_lat, cand_lon))
+    return candidates
 
 
-async def _osrm_via_detour(http, origin, dest, base: Route, hits, all_events, radius_m: float) -> tuple[Route, list] | None:
-    candidates = _candidate_via_points(origin, dest, hits, all_events, radius_m)
-    if not candidates:
+def _insert_waypoint_ordered(waypoints: list[tuple[float, float]], new_wp: tuple[float, float]) -> list[tuple[float, float]]:
+    if len(waypoints) <= 2:
+        return [waypoints[0], new_wp, waypoints[-1]]
+    best_idx = 1
+    best_cost = float("inf")
+    for idx in range(1, len(waypoints)):
+        a = waypoints[idx - 1]
+        b = waypoints[idx]
+        cost = (
+            haversine_m(a[0], a[1], new_wp[0], new_wp[1])
+            + haversine_m(new_wp[0], new_wp[1], b[0], b[1])
+            - haversine_m(a[0], a[1], b[0], b[1])
+        )
+        if cost < best_cost:
+            best_cost = cost
+            best_idx = idx
+    return [*waypoints[:best_idx], new_wp, *waypoints[best_idx:]]
+
+
+def _min_clearance_m(coords, still) -> float:
+    if not still:
+        return float("inf")
+    return min(min_dist_to_polyline_m(e.lat, e.lon, coords) for e in still)
+
+
+def _is_better_route(
+    current_route: Route,
+    current_still: list,
+    cand_route: Route | None,
+    cand_still: list | None,
+) -> bool:
+    if cand_route is None or cand_still is None:
+        return False
+    if len(cand_still) < len(current_still):
+        return True
+    if len(cand_still) > len(current_still):
+        return False
+    cur_clear = _min_clearance_m(current_route.coords, current_still)
+    cand_clear = _min_clearance_m(cand_route.coords, cand_still)
+    if cand_clear >= cur_clear + 100.0 and cand_route.distance_m <= max(current_route.distance_m * 1.9, current_route.distance_m + 3000.0):
+        return True
+    if abs(cand_clear - cur_clear) < 30.0 and cand_route.duration_s < current_route.duration_s * 0.92:
+        return True
+    return False
+
+
+async def _osrm_via_detour(http, origin, dest, base: Route, best_route: Route, best_still: list, all_events, radius_m: float) -> tuple[Route, list] | None:
+    if not best_still:
         return None
+    max_dist = max(base.distance_m * 2.8, base.distance_m + 4000.0)
+    current_wps = [origin, dest]
+    current_route = best_route
+    current_still = best_still
+    improved = False
 
-    async def probe(via_point):
-        try:
-            routes = await _osrm_points(http, [origin, via_point, dest], alternatives=False)
-            return routes[0]
-        except RouteError:
-            return None
+    for _step in range(3):
+        if not current_still:
+            break
+        probe_list = []
+        for target in current_still[:3]:
+            for cand in _candidate_via_points_for_hit(origin, dest, current_route.coords, target, all_events, radius_m):
+                wps = _insert_waypoint_ordered(current_wps, cand)
+                probe_list.append(wps)
+        if not probe_list:
+            break
 
-    results = await asyncio.gather(*(probe(pt) for pt in candidates))
-    max_dist = max(base.distance_m * 2.8, base.distance_m + 3500.0)
-    best_route = None
-    best_still = None
-    for candidate_route in results:
-        if candidate_route is None or candidate_route.distance_m > max_dist:
-            continue
-        still = events_near(candidate_route.coords, all_events, radius_m)
-        if best_route is None or (len(still), candidate_route.duration_s) < (len(best_still), best_route.duration_s):
-            best_route = candidate_route
-            best_still = still
-    if best_route is None:
+        async def probe(wps):
+            try:
+                routes = await _osrm_points(http, wps, alternatives=False)
+                return wps, routes[0]
+            except RouteError:
+                return wps, None
+
+        results = await asyncio.gather(*(probe(wps) for wps in probe_list[:12]))
+        step_best_wps = None
+        step_best_route = current_route
+        step_best_still = current_still
+
+        for wps, cand_route in results:
+            if cand_route is None or cand_route.distance_m > max_dist:
+                continue
+            cand_still = events_near(cand_route.coords, all_events, radius_m)
+            if _is_better_route(step_best_route, step_best_still, cand_route, cand_still):
+                step_best_wps = wps
+                step_best_route = cand_route
+                step_best_still = cand_still
+
+        if step_best_wps is None:
+            break
+        current_wps = step_best_wps
+        current_route = step_best_route
+        current_still = step_best_still
+        improved = True
+
+    if not improved:
         return None
-    return best_route, best_still
+    return current_route, current_still
 
 
 def events_near(coords, events, radius_m):
@@ -174,11 +296,7 @@ def events_near(coords, events, radius_m):
 
 
 def _pick_better(current_route: Route, current_still: list, cand_route: Route | None, cand_still: list | None) -> tuple[Route, list]:
-    if cand_route is None or cand_still is None:
-        return current_route, current_still
-    if len(cand_still) < len(current_still):
-        return cand_route, cand_still
-    if len(cand_still) == len(current_still) and cand_route.duration_s < current_route.duration_s * 0.92:
+    if _is_better_route(current_route, current_still, cand_route, cand_still):
         return cand_route, cand_still
     return current_route, current_still
 
@@ -198,13 +316,13 @@ async def build_route(http, origin, dest, events, radius_m=None) -> Result:
         best_route, best_still = _pick_better(best_route, best_still, alt, still)
 
     if best_still:
-        ors_route = await _ors_avoid_route(http, origin, dest, events, radius_m)
+        ors_route = await _ors_avoid_route(http, origin, dest, events, radius_m, hits=best_still)
         if ors_route is not None:
             ors_still = events_near(ors_route.coords, events, radius_m)
             best_route, best_still = _pick_better(best_route, best_still, ors_route, ors_still)
 
     if best_still:
-        via_res = await _osrm_via_detour(http, origin, dest, base, best_still, events, radius_m)
+        via_res = await _osrm_via_detour(http, origin, dest, base, best_route, best_still, events, radius_m)
         if via_res is not None:
             best_route, best_still = _pick_better(best_route, best_still, via_res[0], via_res[1])
 

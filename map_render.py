@@ -306,6 +306,11 @@ def _draw_hud(overlay: Image.Image, result, visible_events: list):
         status_title = "УСЛОВНО БЕЗОПАСНЫЙ ОБЪЕЗД"
         accent = (34, 197, 94, 255)
         detail = f"Опасные точки обойдены • {km:.1f} км • ~{mins} мин ({extra:+d} мин)"
+    elif result.detoured and result.still:
+        extra = round((result.route.duration_s - result.baseline.duration_s) / 60.0)
+        status_title = "ЧАСТИЧНЫЙ ОБЪЕЗД: ЧАСТЬ ТОЧЕК ОБОЙДЕНА"
+        accent = (245, 158, 11, 255)
+        detail = f"Рядом осталось: {len(result.still)} отм. • {km:.1f} км • ~{mins} мин ({extra:+d} мин)"
     else:
         status_title = "ВНИМАНИЕ: РЯДОМ ЕСТЬ ОТМЕТКИ"
         accent = (245, 158, 11, 255)

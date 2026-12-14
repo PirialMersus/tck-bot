@@ -8,7 +8,7 @@ from aiogram.types import BufferedInputFile, Message
 
 import config
 from extract import extract_route_points, normalize_place
-from geo import geocode, sample_points
+from geo import geocode, min_dist_to_polyline_m, sample_points
 from map_render import render_route_map
 from routing import RouteError, build_route
 
@@ -36,8 +36,12 @@ def _ago(ts: float) -> str:
     return f"{m} мин назад" if m < 60 else f"{m // 60} ч {m % 60} мин назад"
 
 
-def _line(e) -> str:
-    return f"• {_ago(e.ts)} — {e.place} ({KIND_RU.get(e.kind, e.kind)})"
+def _line(e, coords=None) -> str:
+    dist_info = ""
+    if coords:
+        dist_m = round(min_dist_to_polyline_m(e.lat, e.lon, coords))
+        dist_info = f", ~{dist_m} м от пути"
+    return f"• {_ago(e.ts)} — {e.place} ({KIND_RU.get(e.kind, e.kind)}{dist_info})"
 
 
 def google_link(origin, dest, coords, with_waypoints: bool) -> str:
@@ -161,10 +165,18 @@ async def on_text(message: Message, store, http, cache, state):
             f"Условно безопасный объезд: {km:.1f} км, ~{mins} мин ({extra:+d} мин к прямому).\n"
             "Обхожу:\n" + "\n".join(_line(e) for e in res.hits)
         )
+    elif res.detoured and res.still:
+        extra = round((r.duration_s - b.duration_s) / 60)
+        bypassed = [e for e in res.hits if e not in res.still]
+        parts = [f"⚠️ Частичный объезд: {km:.1f} км, ~{mins} мин ({extra:+d} мин к прямому)."]
+        if bypassed:
+            parts.append("Обошёл:\n" + "\n".join(_line(e) for e in bypassed))
+        parts.append("Рядом с объездом:\n" + "\n".join(_line(e, r.coords) for e in res.still))
+        head = "\n".join(parts)
     else:
         head = (
             f"⚠️ Полностью объехать не удалось: {km:.1f} км, ~{mins} мин.\nРядом с маршрутом отметки:\n"
-            + "\n".join(_line(e) for e in (res.still or res.hits))
+            + "\n".join(_line(e, r.coords) for e in (res.still or res.hits))
         )
 
     body = f"{head}\n\n{link}\n\nОтметки могли устареть или быть ложными."

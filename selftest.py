@@ -175,7 +175,7 @@ def test_routing():
                 routing.Route(6200, 720, [[30.70, 46.48], [30.72, 46.49], [30.74, 46.48]]),
             ]
 
-        async def fake_ors_none(http, o, d, events, radius_m):
+        async def fake_ors_none(http, o, d, events, radius_m, hits=None):
             return None
 
         routing._osrm = fake_osrm_with_alt
@@ -191,7 +191,7 @@ def test_routing():
         async def fake_osrm_only_bad(http, o, d, alternatives=False):
             return [routing.Route(5000, 600, [[30.70, 46.48], [30.72, 46.48], [30.74, 46.48]])]
 
-        async def fake_ors_clean(http, o, d, events, radius_m):
+        async def fake_ors_clean(http, o, d, events, radius_m, hits=None):
             return routing.Route(6800, 800, [[30.70, 46.48], [30.72, 46.495], [30.74, 46.48]])
 
         routing._osrm = fake_osrm_only_bad
@@ -212,6 +212,26 @@ def test_routing():
         at_origin = Event(now, 46.48, 30.70, "Origin", "van")
         polys = routing._build_avoid_polygons((46.48, 30.70), (46.48, 30.74), [at_origin, on_route], 350)
         assert len(polys) == 1
+
+        routing._ors_avoid_route = orig_ors
+        orig_post = routing._ors_post_avoid
+        orig_key = routing.config.ORS_API_KEY
+        try:
+            routing.config.ORS_API_KEY = "test-key"
+            post_calls = []
+
+            async def fake_post(http, o, d, polygons):
+                post_calls.append(len(polygons))
+                if len(post_calls) == 1:
+                    return None
+                return routing.Route(7100, 820, [[30.70, 46.48], [30.72, 46.495], [30.74, 46.48]])
+
+            routing._ors_post_avoid = fake_post
+            adaptive_rt = asyncio.run(routing._ors_avoid_route(None, (46.48, 30.70), (46.48, 30.74), [on_route], 350, hits=[on_route]))
+            assert adaptive_rt is not None and len(post_calls) == 2
+        finally:
+            routing._ors_post_avoid = orig_post
+            routing.config.ORS_API_KEY = orig_key
     finally:
         routing._osrm = orig_osrm
         routing._osrm_points = orig_osrm_points
@@ -230,7 +250,7 @@ def test_map_render():
             Event(now - 300, 46.445, 30.745, "Фонтанская дорога", "van"),
             Event(now - 600, 46.455, 30.750, "пр. Шевченко", "checkpoint"),
         ]
-        for still_list, detoured in [([], True), ([events[0]], False), ([], False)]:
+        for still_list, detoured in [([], True), ([events[0]], True), ([events[0]], False), ([], False)]:
             res = routing.Result(
                 route=routing.Route(3200, 420, [[30.740, 46.435], [30.735, 46.450], [30.748, 46.462]]),
                 baseline=routing.Route(2600, 360, [[30.740, 46.435], [30.745, 46.445], [30.748, 46.462]]),
@@ -344,6 +364,25 @@ def test_bot_commands_and_modes():
         m_err = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
         asyncio.run(bot.on_text(m_err, store, None, {}, {"origin": None}))
         assert m_err.answers[0][0] == "Маршрут не найден."
+
+        async def fake_build_partial(http, origin, dest, events):
+            ev1 = Event(now - 60, 46.45164, 30.74338, "Сегедская", "van")
+            ev2 = Event(now - 60, 46.48415, 30.74830, "Канатная", "van")
+            return routing.Result(
+                routing.Route(8100, 1080, [[origin[1], origin[0]], [30.758, 46.462], [dest[1], dest[0]]]),
+                routing.Route(6600, 720, [[origin[1], origin[0]], [30.743, 46.452], [dest[1], dest[0]]]),
+                [ev1, ev2],
+                [ev2],
+                True,
+            )
+
+        bot.build_route = fake_build_partial
+        m_partial = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
+        asyncio.run(bot.on_text(m_partial, store, None, {}, {"origin": None}))
+        assert len(m_partial.photos) == 1
+        assert "Частичный объезд" in m_partial.photos[0][1]
+        assert "Обошёл:" in m_partial.photos[0][1]
+        assert "Рядом с объездом:" in m_partial.photos[0][1]
 
         async def fake_build_long_detour(http, origin, dest, events):
             big_hits = [Event(now - 60, 46.44, 30.74, f"Длинная улица имени {i}", "van") for i in range(25)]
