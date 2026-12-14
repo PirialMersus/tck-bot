@@ -1,6 +1,9 @@
 import asyncio
 import datetime
 import io
+import re
+import shutil
+import subprocess
 import time
 from html.parser import HTMLParser
 from types import SimpleNamespace
@@ -825,6 +828,11 @@ def test_bot_ui_and_menu():
                 html_text = await r_map.text()
                 assert "/assets/leaflet.js" in html_text and "/tiles/{z}/{x}/{y}.png" in html_text
                 assert "Блокпост 10 Апреля" in html_text
+                if shutil.which("node"):
+                    scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.S)
+                    assert scripts
+                    chk = subprocess.run(["node", "--check"], input=scripts[-1], text=True, capture_output=True)
+                    assert chk.returncode == 0, chk.stderr
                 r_api = await client.get("/api/events")
                 assert r_api.status == 200
                 data = await r_api.json()
