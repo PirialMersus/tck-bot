@@ -108,7 +108,7 @@ def test_geo():
     assert min_dist_to_polyline_m(46.48, 30.70, [[30.70, 46.48], [30.70, 46.48]]) < 1
     pts = sample_points(line, 3)
     assert len(pts) == 3 and pts[0][1] < pts[1][1] < pts[2][1]
-    assert geo._ru_to_uk_query("улица Фонтанская дорога, 25Ж") == "вулиця Фонтанська дорога, 25Ж"
+    assert geo._ru_to_uk_query("улица Преображенская, 24") == "вулиця Преображенська, 24"
     assert sample_points([], 3) == []
     assert sample_points(line, 0) == []
     assert sample_points([[30.70, 46.48], [30.70, 46.48]], 3) == []
@@ -135,7 +135,7 @@ def test_geocode():
                     return FakeResp(629, [])
                 if "далеко" in q:
                     return FakeResp(200, [{"lat": "50.45", "lon": "30.52", "display_name": "Київ"}])
-                return FakeResp(200, [{"lat": "46.44", "lon": "30.74", "display_name": "Фонтанська дорога, Одеса"}])
+                return FakeResp(200, [{"lat": "46.48", "lon": "30.73", "display_name": "вулиця Преображенська, Одеса"}])
             if "pelias" in url:
                 q = params["text"]
                 if "пелиас" in q:
@@ -172,9 +172,9 @@ def test_geocode():
         http = FakeHttp()
         cache = {}
         assert asyncio.run(geo.geocode(http, "", cache)) is None
-        res1 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
-        assert res1 is not None and abs(res1[0] - 46.44) < 0.001
-        res2 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
+        res1 = asyncio.run(geo.geocode(http, "Преображенская улица", cache))
+        assert res1 is not None and abs(res1[0] - 46.48) < 0.001
+        res2 = asyncio.run(geo.geocode(http, "Преображенская улица", cache))
         assert res2 == res1 and http.nom_calls == 1
 
         res_pelias, err_pelias = asyncio.run(geo.geocode_detailed(http, "пелиас", cache))
@@ -247,11 +247,11 @@ def test_extract_all():
         items = asyncio.run(extract.extract("Блокпост Аркадия 5 минут назад"))
         assert len(items) == 1 and items[0]["kind"] == "checkpoint"
 
-        extract._get_client = lambda: FakeClient(FakeResp("вул. Фонтанська дорога, 25Ж"))
-        assert asyncio.run(extract.normalize_place("фонтанка 25ж")) == "вул. Фонтанська дорога, 25Ж"
+        extract._get_client = lambda: FakeClient(FakeResp("вул. Преображенська, 24"))
+        assert asyncio.run(extract.normalize_place("преображенка 24")) == "вул. Преображенська, 24"
 
-        extract._get_client = lambda: FakeClient(FakeResp('{"origin":"Фонтанська 25Ж","destination":"Фітнес Стадіум"}'))
-        assert asyncio.run(extract.extract_route_points("от фонтанки к стадиону")) == ("Фонтанська 25Ж", "Фітнес Стадіум")
+        extract._get_client = lambda: FakeClient(FakeResp('{"origin":"Преображенська, 24","destination":"Парк Шевченка"}'))
+        assert asyncio.run(extract.extract_route_points("от центра к парку")) == ("Преображенська, 24", "Парк Шевченка")
 
         extract._get_client = lambda: FakeClient(FakeResp("", fail=True))
         assert asyncio.run(extract.extract("тест")) == []
@@ -262,11 +262,11 @@ def test_extract_all():
 
 
 def test_parse_route_parts():
-    assert bot.parse_route_parts("Фонтанская дорога, 25Ж на фитнес-стадиум") == ("Фонтанская дорога, 25Ж", "фитнес-стадиум")
-    assert bot.parse_route_parts("Фонтанская дорога, 25Ж -> фитнес-стадиум") == ("Фонтанская дорога, 25Ж", "фитнес-стадиум")
-    assert bot.parse_route_parts("Фонтанская дорога, 25Ж → фитнес-стадиум") == ("Фонтанская дорога, 25Ж", "фитнес-стадиум")
-    assert bot.parse_route_parts("Фонтанская дорога, 25Ж => фитнес-стадиум") == ("Фонтанская дорога, 25Ж", "фитнес-стадиум")
-    assert bot.parse_route_parts("Фонтанская дорога, 25Ж — фитнес-стадиум") == ("Фонтанская дорога, 25Ж", "фитнес-стадиум")
+    assert bot.parse_route_parts("ул. Преображенская, 24 на парк Шевченко") == ("ул. Преображенская, 24", "парк Шевченко")
+    assert bot.parse_route_parts("ул. Преображенская, 24 -> парк Шевченко") == ("ул. Преображенская, 24", "парк Шевченко")
+    assert bot.parse_route_parts("ул. Преображенская, 24 → парк Шевченко") == ("ул. Преображенская, 24", "парк Шевченко")
+    assert bot.parse_route_parts("ул. Преображенская, 24 => парк Шевченко") == ("ул. Преображенская, 24", "парк Шевченко")
+    assert bot.parse_route_parts("ул. Преображенская, 24 — парк Шевченко") == ("ул. Преображенская, 24", "парк Шевченко")
     assert bot.parse_route_parts("от Привоза до Аркадии") == ("Привоза", "Аркадии")
     assert bot.parse_route_parts("с Таирова на Поскот") == ("Таирова", "Поскот")
     assert bot.parse_route_parts("ТЦ на Семёна Палия") is None
@@ -359,7 +359,7 @@ def test_map_render():
         map_render._fetch_tile = fake_tile
         now = time.time()
         events = [
-            Event(now - 300, 46.445, 30.745, "Фонтанская дорога", "van"),
+            Event(now - 300, 46.445, 30.745, "ул. Дерибасовская", "van"),
             Event(now - 600, 46.455, 30.750, "пр. Шевченко", "checkpoint"),
         ]
         for still_list, detoured in [([], True), ([events[0]], True), ([events[0]], False), ([], False)]:
@@ -470,7 +470,7 @@ def test_bot_commands_and_modes():
 
         m_help = FakeMessage("/start", user_id=2002, chat_id=2002, username="alex", first_name="Алекс", tg_bot=tg_bot)
         asyncio.run(bot.on_help(m_help, user_origins, known_users))
-        assert "Фонтанская дорога, 25Ж на фитнес-стадиум" in m_help.answers[0][0]
+        assert "ул. Преображенская, 24 на парк Шевченко" in m_help.answers[0][0]
         assert m_help.answers[0][1].get("parse_mode") == "HTML"
         assert m_help.answers[0][1].get("reply_markup") == bot.MAIN_KEYBOARD
         assert 2002 in known_users
@@ -490,28 +490,28 @@ def test_bot_commands_and_modes():
         asyncio.run(bot.on_events(m_ev, store, user_origins, known_users))
         assert "микроавтобус (ТЦК)" in m_ev.answers[0][0] and "блокпост" in m_ev.answers[0][0]
 
-        m_loc_u1 = FakeMessage(location=SimpleNamespace(latitude=46.4285, longitude=30.7445), user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_loc_u1 = FakeMessage(location=SimpleNamespace(latitude=46.4835, longitude=30.7315), user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_location(m_loc_u1, user_origins, known_users))
         m_loc_u2 = FakeMessage(location=SimpleNamespace(latitude=46.4800, longitude=30.7100), user_id=3003, chat_id=3003, username="olga", first_name="Ольга", tg_bot=tg_bot)
         asyncio.run(bot.on_location(m_loc_u2, user_origins, known_users))
-        assert user_origins[2002] == (46.4285, 30.7445)
+        assert user_origins[2002] == (46.4835, 30.7315)
         assert user_origins[3003] == (46.4800, 30.7100)
         assert len(tg_bot.sent_messages) == 2
 
         async def fake_geocode_detailed(http, place, cache):
             p = place.lower()
-            if "фонтан" in p:
-                return (46.4285, 30.7445, "Фонтанська дорога, 25Ж"), ""
-            if "стадіум" in p or "стадиум" in p or "fitness" in p:
-                return (46.4623, 30.7501, "Фітнес Стадіум"), ""
+            if "преображен" in p:
+                return (46.4835, 30.7315, "вулиця Преображенська, 24"), ""
+            if "шевченк" in p or "парк" in p or "park" in p:
+                return (46.4750, 30.7520, "Парк Шевченка"), ""
             return None, "Nominatim: HTTP 429; Photon: пусто"
 
         async def fake_normalize(place):
-            return "Fitness Stadium" if "спорт" in place.lower() else ""
+            return "Shevchenko Park" if "сквер" in place.lower() else ""
 
         async def fake_extract_pts(text):
             if "свободный запрос" in text:
-                return ("Фонтанская 25Ж", "Фитнес-стадиум")
+                return ("Преображенская, 24", "Парк Шевченко")
             return None
 
         async def fake_build_clean(http, origin, dest, events):
@@ -532,7 +532,7 @@ def test_bot_commands_and_modes():
         bot.build_route = fake_build_clean
         bot.render_route_map = fake_render_ok
 
-        m_pair = FakeMessage("Фонтанская дорога, 25Ж на фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_pair = FakeMessage("ул. Преображенская, 24 на парк Шевченко", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_pair, store, None, {}, user_origins, known_users))
         assert len(m_pair.photos) == 1
         assert "Условно безопасный проезд" in m_pair.photos[0][1]
@@ -553,7 +553,7 @@ def test_bot_commands_and_modes():
         assert "Сначала пришли геопозицию" in m_no_origin.answers[-1][0]
         assert m_no_origin.status_messages[0].deleted is True
 
-        m_with_origin = FakeMessage("спорт зал", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_with_origin = FakeMessage("сквер", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_with_origin, store, None, {}, user_origins, known_users))
         assert len(m_with_origin.photos) == 1
 
@@ -567,7 +567,7 @@ def test_bot_commands_and_modes():
             raise routing.RouteError("Маршрут не найден.")
 
         bot.build_route = fake_build_err
-        m_err = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_err = FakeMessage("Преображенская, 24 -> парк Шевченко", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_err, store, None, {}, user_origins, known_users))
         assert m_err.answers[-1][0] == "Маршрут не найден."
         assert m_err.status_messages[0].deleted is True
@@ -584,7 +584,7 @@ def test_bot_commands_and_modes():
             )
 
         bot.build_route = fake_build_partial
-        m_partial = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_partial = FakeMessage("Преображенская, 24 -> парк Шевченко", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_partial, store, None, {}, user_origins, known_users))
         assert len(m_partial.photos) == 1
         assert "Частичный объезд" in m_partial.photos[0][1]
@@ -600,7 +600,7 @@ def test_bot_commands_and_modes():
             )
 
         bot.build_route = fake_build_long_detour
-        m_long = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_long = FakeMessage("Преображенская, 24 -> парк Шевченко", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_long, store, None, {}, user_origins, known_users))
         assert len(m_long.photos) == 1 and len(m_long.answers) == 2
         assert "&waypoints=" in m_long.answers[-1][0]
@@ -609,7 +609,7 @@ def test_bot_commands_and_modes():
             return None
 
         bot.render_route_map = fake_render_none
-        m_no_img = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        m_no_img = FakeMessage("Преображенская, 24 -> парк Шевченко", user_id=2002, chat_id=2002, tg_bot=tg_bot)
         asyncio.run(bot.on_text(m_no_img, store, None, {}, user_origins, known_users))
         assert len(m_no_img.photos) == 0 and len(m_no_img.answers) == 2
 
@@ -637,7 +637,7 @@ def test_bot_commands_and_modes():
         assert "начал/возобновил" in tg_bot.sent_messages[-1][1]
 
         blocked_bot = FakeTelegramBot(fail_user_action=True)
-        m_blocked = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=3003, chat_id=3003, username="olga", first_name="Ольга", tg_bot=blocked_bot, fail_answer=True)
+        m_blocked = FakeMessage("Преображенская, 24 -> парк Шевченко", user_id=3003, chat_id=3003, username="olga", first_name="Ольга", tg_bot=blocked_bot, fail_answer=True)
         asyncio.run(bot.on_text(m_blocked, store, None, {}, user_origins, known_users))
         assert 3003 not in user_origins and 3003 not in known_users
         assert "заблокировал бота" in blocked_bot.sent_messages[-1][1]
