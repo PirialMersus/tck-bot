@@ -722,7 +722,10 @@ def _compose_route_map_sync(
         (int(ax - 22), int(ay - 22), int(ax + 22), int(ay + 22)),
         (int(bx - 22), int(by - 22), int(bx + 22), int(by + 22)),
     ]
-    _draw_event_markers_and_labels(markers_draw, visible_events, occupied, symbol_font, label_font, now, label_limit=12, numbered=False)
+    # Подписей улиц у меток нет и здесь: подробные плашки на маршрутной
+    # картинке дают кашу поверх линии. Остаются зоны, буквы типов
+    # на метках и бейдж объезда ниже.
+    _draw_event_markers_and_labels(markers_draw, visible_events, occupied, symbol_font, label_font, now, label_limit=0, numbered=False)
     _draw_detour_time_badge(markers_draw, main_pts, base_pts, result, occupied)
 
     _draw_endpoint_marker(markers_draw, ax, ay, "А", (37, 99, 235, 255), endpoint_font)

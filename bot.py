@@ -51,6 +51,13 @@ class SupportState(StatesGroup):
     waiting_message = State()
 
 
+class OriginTextState(StatesGroup):
+    # Юзер нажал «📍 Моя геопозиция» (или бот сам попросил точку
+    # «откуда»): следующий одиночный адрес текстом — это адрес
+    # отправления, его запоминаем как saved origin и спрашиваем «куда».
+    waiting_address = State()
+
+
 BOT_DESCRIPTION = (
     "🛡 Навигатор безопасных маршрутов\n\n"
     "Строю маршруты по городу в объезд свежих отметок ТЦК, патрулей и блокпостов из локальных чатов.\n\n"
@@ -130,7 +137,7 @@ HELP = (
     "Строю маршруты в обход свежих отметок ТЦК, патрулей и блокпостов из городских чатов.\n\n"
     "<b>Как построить маршрут</b>\n"
     "1️⃣ <b>В одно касание от вас</b>\n"
-    "Нажмите <b>📍 Моя геопозиция</b> внизу и пришлите геопозицию через 📎-скрепку (или отправьте Live Location), затем напишите, куда едете.\n\n"
+    "Нажмите <b>📍 Моя геопозиция</b> внизу и пришлите геопозицию через 📎-скрепку (или отправьте Live Location), затем напишите, куда едете. Текстом тоже можно: после кнопки напишите адрес, откуда едете, — бот запомнит его и спросит, куда.\n\n"
     "2️⃣ <b>Одной строкой</b> — напишите откуда и куда простыми словами:\n"
     "• <code>Преображенская 24 -&gt; Аркадия</code>\n"
     "• <code>Преображенская 24 на Аркадию</code>\n"
@@ -288,15 +295,26 @@ def _format_events_list(items: list, now: float | None = None) -> str:
 
 
 async def _clear_support_mode(user_id: int | None, state: FSMContext | None):
+    # Заодно снимает ожидание адреса «откуда» (OriginTextState):
+    # любой другой обработчик через этот хелпер отменяет оба режима.
     if user_id is not None:
         WAITING_SUPPORT_USERS.discard(user_id)
     if state is not None:
         try:
             current = await state.get_state()
-            if current == SupportState.waiting_message.state:
+            if current in (SupportState.waiting_message.state, OriginTextState.waiting_address.state):
                 await state.clear()
         except Exception:
             pass
+
+
+async def _is_awaiting_origin_address(state: FSMContext | None) -> bool:
+    if state is None:
+        return False
+    try:
+        return await state.get_state() == OriginTextState.waiting_address.state
+    except Exception:
+        return False
 
 
 async def _is_in_support_mode(user_id: int | None, state: FSMContext | None) -> bool:
@@ -1758,6 +1776,14 @@ async def on_status(
     user_id = message.from_user.id if message.from_user else None
     await _clear_support_mode(user_id, state)
     if not _is_admin(user_id):
+        await _safe_answer(
+            message,
+            "Эта кнопка доступна только администратору.",
+            user_origins,
+            known_users,
+            storage=storage,
+            reply_markup=_keyboard_for_user(user_id),
+        )
         return
     await _ensure_user_registered(message.from_user, message.bot, known_users, storage=storage)
     stats = runtime_stats or {}
@@ -1960,11 +1986,16 @@ async def on_location_button(
         return
     await _ensure_user_registered(message.from_user, message.bot, known_users, storage=storage)
     await _clear_support_mode(user_id, state)
+    if state is not None:
+        try:
+            await state.set_state(OriginTextState.waiting_address)
+        except Exception:
+            pass
     await _safe_answer(
         message,
-        "📍 Прикрепите геопозицию: кнопка 📎 (скрепка) → «Геопозиция» → отправить.\n"
-        "Или просто напишите адрес места, откуда едете — например: «Преображенская 24 -> Аркадия».\n\n"
-        "Затем напишите, куда едете.",
+        "📍 Пришлите геопозицию: кнопка 📎 (скрепка) → «Геопозиция» → отправить, затем напишите, куда едете.\n"
+        "Или просто напишите адрес, откуда едете (только его) — запомню точку и спрошу, куда.\n"
+        "Можно и сразу обе точки одной строкой: «Преображенская 24 -> Аркадия».",
         user_origins,
         known_users,
         storage=storage,
@@ -2032,6 +2063,53 @@ async def on_text(
     if parsed is None and not saved_origin:
         parsed = await extract_route_points(text, http=http, storage=storage)
 
+    # Юзер нажал «📍 Моя геопозиция» и теперь пишет адрес одним
+    # сообщением: без сохранённого «откуда» одиночный адрес раньше
+    # уходил в петлю «Сначала нажмите Моя геопозиция…». Теперь такой
+    # адрес запоминаем как точку отправления и спрашиваем «куда».
+    # Если сохранённый старт уже есть — состояние ожидания снимаем
+    # и идём обычным путём (текст — это адрес назначения).
+    if await _is_awaiting_origin_address(state):
+        if parsed is not None or saved_origin:
+            await _clear_support_mode(user_id, state)
+        else:
+            o, o_info = await _resolve(http, text, cache, storage=storage, user_id=user_id, user_places=user_places)
+            if o:
+                origin_label = o[2] if len(o) > 2 and o[2] else o_info
+                if user_id is not None:
+                    user_origins[user_id] = (o[0], o[1])
+                    USER_ORIGIN_META[user_id] = {"label": origin_label, "ts": time.time()}
+                    if storage is not None:
+                        await storage.set_user_origin(user_id, o[0], o[1])
+                await _clear_support_mode(user_id, state)
+                await _safe_delete_status(status_msg)
+                rows = []
+                map_btn = _interactive_map_button(user_id)
+                if map_btn is not None:
+                    rows.append([map_btn])
+                rows.append([InlineKeyboardButton(text="🗑 Сбросить старт", callback_data="origin:clear")])
+                await _safe_answer(
+                    message,
+                    f"📍 Точка «откуда» запомнена: {origin_label}\nТеперь напишите, куда едете.",
+                    user_origins,
+                    known_users,
+                    storage=storage,
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                )
+                return
+            await _safe_delete_status(status_msg)
+            await _safe_answer(
+                message,
+                f"Не нашёл адрес «{text}» ({o_info}).\n"
+                "Пришлите геопозицию через 📎 или напишите другой адрес, откуда едете. "
+                "Либо сразу обе точки: «откуда -> куда».",
+                user_origins,
+                known_users,
+                storage=storage,
+                reply_markup=_keyboard_for_user(user_id),
+            )
+            return
+
     if parsed is not None:
         o, o_info = await _resolve(http, parsed[0], cache, storage=storage, user_id=user_id, user_places=user_places)
         d, d_info = await _resolve(http, parsed[1], cache, storage=storage, user_id=user_id, user_places=user_places)
@@ -2052,9 +2130,16 @@ async def on_text(
     else:
         if not saved_origin:
             await _safe_delete_status(status_msg)
+            if state is not None:
+                try:
+                    await state.set_state(OriginTextState.waiting_address)
+                except Exception:
+                    pass
             await _safe_answer(
                 message,
-                "Сначала нажмите «📍 Моя геопозиция» или напишите «откуда -> куда» (или «откуда на куда»).",
+                "Не хватает точки «откуда». Нажмите «📍 Моя геопозиция» и пришлите геопозицию "
+                "или просто напишите адрес, откуда едете, — запомню и спрошу, куда. "
+                "Или сразу две точки: «откуда -> куда».",
                 user_origins,
                 known_users,
                 storage=storage,

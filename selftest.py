@@ -798,6 +798,17 @@ def test_map_render():
         assert len(deduped) == 3
         assert len(focus) == 2
 
+        # Маршрутная картинка — тоже без подписей улиц у меток.
+        _captured_label_kwargs.clear()
+        map_render._draw_event_markers_and_labels = _spy_draw_labels
+        try:
+            route_map_bytes = asyncio.run(map_render.render_route_map(None, (46.435, 30.740), (46.462, 30.748), res, events, 350))
+        finally:
+            map_render._draw_event_markers_and_labels = _orig_draw_labels
+        assert route_map_bytes is not None and route_map_bytes.startswith(b"\xff\xd8\xff")
+        assert _captured_label_kwargs.get("label_limit") == 0
+        assert _captured_label_kwargs.get("numbered") is False
+
         async def fail_tile(http, z, x, y):
             return None
 
@@ -1587,6 +1598,7 @@ def test_bot_ui_and_menu():
         orig_build_route = bot.build_route
         orig_render_route = bot.render_route_map
         orig_geocode = bot.geocode_detailed
+        orig_extract_pts = bot.extract_route_points
 
         bot.config.ALLOWED_USER_ID = 777
         bot.config.WEBAPP_URL = "https://example.onrender.com"
@@ -1615,10 +1627,14 @@ def test_bot_ui_and_menu():
         async def fake_geocode(http, place, cache, storage=None):
             return (46.485, 30.735, "Дерибасівська"), ""
 
+        async def fake_extract_pts(text, http=None, storage=None):
+            return None
+
         bot.render_events_map = fake_render_events
         bot.build_route = fake_build_route
         bot.render_route_map = fake_render_route
         bot.geocode_detailed = fake_geocode
+        bot.extract_route_points = fake_extract_pts
         try:
             cases = [
                 (1, 2002, "Test", "/help"),
@@ -1632,6 +1648,12 @@ def test_bot_ui_and_menu():
                 (9, 777, "Admin", "/add checkpoint Дерибасовская"),
                 (10, 777, "Admin", "/remove Дерибасовская"),
                 (16, 2002, "Test", bot.BTN_LOCATION),
+                # Свежий юзер без сохранённого старта: кнопка геопозиции,
+                # затем адрес «откуда» одним сообщением, затем «куда».
+                (17, 3003, "Test2", bot.BTN_LOCATION),
+                (18, 3003, "Test2", "Преображенская 24"),
+                (19, 3003, "Test2", "Парк Шевченко"),
+                (20, 2002, "Test", bot.BTN_STATUS),
             ]
             for idx, uid, name, text in cases:
                 upd = Update(
@@ -1728,6 +1750,7 @@ def test_bot_ui_and_menu():
             bot.build_route = orig_build_route
             bot.render_route_map = orig_render_route
             bot.geocode_detailed = orig_geocode
+            bot.extract_route_points = orig_extract_pts
             bot.router._parent_router = prev_parent
             bot.config.ALLOWED_USER_ID = prev_admin_id
             bot.config.WEBAPP_URL = prev_webapp_url
@@ -1742,6 +1765,8 @@ def test_bot_ui_and_menu():
         assert any("📩 Сообщение в поддержку от пользователя:" in t for t in texts)
         assert any("Оповещения по маршруту" in t for t in texts)
         assert any("Эта кнопка доступна только администратору." in t for t in texts)
+        assert sum(1 for t in texts if "Эта кнопка доступна только администратору." in t) >= 2
+        assert any("Точка «откуда» запомнена" in t and "Теперь напишите, куда едете" in t for t in texts)
         assert any("Статус системы" in t for t in texts)
         assert any("Gemini" in t and "extract_batch" in t and "normalize_place" in t for t in texts)
         assert any("из них свежих <15м" in t for t in texts)
