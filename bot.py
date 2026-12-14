@@ -1,10 +1,12 @@
+import logging
 import re
 import time
 from urllib.parse import quote
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import BufferedInputFile, ChatMemberUpdated, Message
 
 import config
 from extract import extract_route_points, normalize_place
@@ -12,8 +14,9 @@ from geo import geocode, min_dist_to_polyline_m, sample_points
 from map_render import render_route_map
 from routing import RouteError, build_route
 
+log = logging.getLogger("bot")
+
 router = Router()
-router.message.filter(F.from_user.id == config.ALLOWED_USER_ID)
 
 HELP = (
     "Как пользоваться:\n"
@@ -42,6 +45,94 @@ def _line(e, coords=None) -> str:
         dist_m = round(min_dist_to_polyline_m(e.lat, e.lon, coords))
         dist_info = f", ~{dist_m} м от пути"
     return f"• {_ago(e.ts)} — {e.place} ({KIND_RU.get(e.kind, e.kind)}{dist_info})"
+
+
+def _format_user(user) -> str:
+    if user is None:
+        return "неизвестный пользователь"
+    full_name = getattr(user, "full_name", None) or " ".join(
+        part for part in (getattr(user, "first_name", ""), getattr(user, "last_name", "")) if part
+    ) or "Без имени"
+    username = getattr(user, "username", None)
+    handle = f"@{username}, " if username else ""
+    return f"{full_name} ({handle}id: {user.id})"
+
+
+def _purge_user_data(user_id: int | None, user_origins: dict, known_users: set):
+    if user_id is None:
+        return
+    user_origins.pop(user_id, None)
+    known_users.discard(user_id)
+
+
+async def _notify_admin(bot, text: str):
+    if not config.ALLOWED_USER_ID or bot is None:
+        return
+    try:
+        await bot.send_message(config.ALLOWED_USER_ID, text)
+    except Exception as exc:
+        log.warning("admin notify failed: %s", type(exc).__name__)
+
+
+async def _ensure_user_registered(user, bot, known_users: set):
+    if user is None or user.id in known_users:
+        return
+    known_users.add(user.id)
+    if user.id != config.ALLOWED_USER_ID:
+        await _notify_admin(bot, f"🟢 Пользователь начал пользоваться ботом:\n{_format_user(user)}")
+
+
+async def _handle_forbidden(user, bot, user_origins: dict, known_users: set):
+    if user is None:
+        return
+    _purge_user_data(user.id, user_origins, known_users)
+    if user.id != config.ALLOWED_USER_ID:
+        await _notify_admin(
+            bot,
+            f"🔴 Пользователь заблокировал бота:\n{_format_user(user)}\nВсе данные пользователя удалены.",
+        )
+
+
+async def _safe_chat_action(message: Message, action: str, user_origins: dict, known_users: set) -> bool:
+    try:
+        await message.bot.send_chat_action(message.chat.id, action)
+        return True
+    except TelegramForbiddenError:
+        await _handle_forbidden(message.from_user, message.bot, user_origins, known_users)
+        return False
+    except TelegramAPIError as exc:
+        log.warning("send_chat_action failed: %s", type(exc).__name__)
+        return True
+
+
+async def _safe_answer(message: Message, text: str, user_origins: dict, known_users: set, **kwargs) -> bool:
+    try:
+        await message.answer(text, **kwargs)
+        return True
+    except TelegramForbiddenError:
+        await _handle_forbidden(message.from_user, message.bot, user_origins, known_users)
+        return False
+    except TelegramAPIError as exc:
+        log.warning("answer failed: %s", type(exc).__name__)
+        return False
+
+
+async def _safe_answer_photo(
+    message: Message,
+    photo: BufferedInputFile,
+    caption: str,
+    user_origins: dict,
+    known_users: set,
+) -> bool:
+    try:
+        await message.answer_photo(photo=photo, caption=caption)
+        return True
+    except TelegramForbiddenError:
+        await _handle_forbidden(message.from_user, message.bot, user_origins, known_users)
+        return False
+    except TelegramAPIError as exc:
+        log.warning("answer_photo failed: %s", type(exc).__name__)
+        return False
 
 
 def google_link(origin, dest, coords, with_waypoints: bool) -> str:
@@ -84,24 +175,57 @@ def parse_route_parts(text: str) -> tuple[str, str] | None:
     return None
 
 
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated, user_origins: dict, known_users: set):
+    chat_type = getattr(event.chat, "type", "private")
+    if chat_type != "private":
+        return
+    user = event.from_user
+    if user is None:
+        return
+    old_status = getattr(event.old_chat_member, "status", None)
+    new_status = getattr(event.new_chat_member, "status", None)
+
+    if new_status in {"kicked", "left"}:
+        _purge_user_data(user.id, user_origins, known_users)
+        if user.id != config.ALLOWED_USER_ID:
+            verb = "заблокировал бота" if new_status == "kicked" else "остановил бота"
+            await _notify_admin(
+                event.bot,
+                f"🔴 Пользователь {verb}:\n{_format_user(user)}\nВсе данные пользователя удалены.",
+            )
+    elif new_status == "member" and old_status in {"kicked", "left", None}:
+        if user.id not in known_users:
+            known_users.add(user.id)
+            if user.id != config.ALLOWED_USER_ID:
+                await _notify_admin(
+                    event.bot,
+                    f"🟢 Пользователь начал/возобновил работу с ботом:\n{_format_user(user)}",
+                )
+
+
 @router.message(Command("start", "help"))
-async def on_help(message: Message):
-    await message.answer(HELP)
+async def on_help(message: Message, user_origins: dict, known_users: set):
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
+    await _safe_answer(message, HELP, user_origins, known_users)
 
 
 @router.message(Command("events"))
-async def on_events(message: Message, store):
+async def on_events(message: Message, store, user_origins: dict, known_users: set):
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
     items = store.active()
     if not items:
-        await message.answer("Активных отметок нет.")
+        await _safe_answer(message, "Активных отметок нет.", user_origins, known_users)
         return
-    await message.answer("Сейчас учитываю:\n" + "\n".join(_line(e) for e in items))
+    await _safe_answer(message, "Сейчас учитываю:\n" + "\n".join(_line(e) for e in items), user_origins, known_users)
 
 
 @router.message(F.location)
-async def on_location(message: Message, state):
-    state["origin"] = (message.location.latitude, message.location.longitude)
-    await message.answer("Точку «откуда» запомнил. Теперь напиши, куда едешь.")
+async def on_location(message: Message, user_origins: dict, known_users: set):
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
+    if message.from_user:
+        user_origins[message.from_user.id] = (message.location.latitude, message.location.longitude)
+    await _safe_answer(message, "Точку «откуда» запомнил. Теперь напиши, куда едешь.", user_origins, known_users)
 
 
 async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
@@ -116,10 +240,14 @@ async def _resolve(http, place: str, cache: dict) -> tuple[tuple | None, str]:
 
 
 @router.message(F.text & ~F.text.startswith("/"))
-async def on_text(message: Message, store, http, cache, state):
+async def on_text(message: Message, store, http, cache, user_origins: dict, known_users: set):
+    await _ensure_user_registered(message.from_user, message.bot, known_users)
+    user_id = message.from_user.id if message.from_user else None
+    saved_origin = user_origins.get(user_id) if user_id is not None else None
+
     text = message.text.strip()
     parsed = parse_route_parts(text)
-    if parsed is None and not state.get("origin"):
+    if parsed is None and not saved_origin:
         parsed = await extract_route_points(text)
 
     if parsed is not None:
@@ -131,26 +259,32 @@ async def on_text(message: Message, store, http, cache, state):
                 missing.append(f"откуда: {o_info}")
             if not d:
                 missing.append(f"куда: {d_info}")
-            await message.answer("Не нашёл:\n• " + "\n• ".join(missing))
+            await _safe_answer(message, "Не нашёл:\n• " + "\n• ".join(missing), user_origins, known_users)
             return
         origin, dest = (o[0], o[1]), (d[0], d[1])
     else:
-        if not state.get("origin"):
-            await message.answer("Сначала пришли геопозицию или напиши «откуда -> куда» (или «откуда на куда»).")
+        if not saved_origin:
+            await _safe_answer(
+                message,
+                "Сначала пришли геопозицию или напиши «откуда -> куда» (или «откуда на куда»).",
+                user_origins,
+                known_users,
+            )
             return
         d, d_info = await _resolve(http, text, cache)
         if not d:
-            await message.answer(f"Не нашёл: {d_info}")
+            await _safe_answer(message, f"Не нашёл: {d_info}", user_origins, known_users)
             return
-        origin, dest = state["origin"], (d[0], d[1])
+        origin, dest = saved_origin, (d[0], d[1])
 
-    await message.bot.send_chat_action(message.chat.id, "upload_photo")
+    if not await _safe_chat_action(message, "upload_photo", user_origins, known_users):
+        return
     active_events = store.active()
 
     try:
         res = await build_route(http, origin, dest, active_events)
     except RouteError as exc:
-        await message.answer(str(exc))
+        await _safe_answer(message, str(exc), user_origins, known_users)
         return
 
     r, b = res.route, res.baseline
@@ -185,10 +319,10 @@ async def on_text(message: Message, store, http, cache, state):
     if map_png:
         photo = BufferedInputFile(map_png, filename="route.png")
         if len(body) <= 1024:
-            await message.answer_photo(photo=photo, caption=body)
+            await _safe_answer_photo(message, photo, body, user_origins, known_users)
         else:
             short_caption = head[:1000] + ("..." if len(head) > 1000 else "")
-            await message.answer_photo(photo=photo, caption=short_caption)
-            await message.answer(body, disable_web_page_preview=True)
+            if await _safe_answer_photo(message, photo, short_caption, user_origins, known_users):
+                await _safe_answer(message, body, user_origins, known_users, disable_web_page_preview=True)
     else:
-        await message.answer(body, disable_web_page_preview=True)
+        await _safe_answer(message, body, user_origins, known_users, disable_web_page_preview=True)

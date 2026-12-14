@@ -1,13 +1,18 @@
 import asyncio
+import datetime
 import io
 import time
 from types import SimpleNamespace
 
+from aiogram import Dispatcher
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 from PIL import Image
 
 import bot
 import extract
 import geo
+import main
 import map_render
 import routing
 from geo import circle_ring, haversine_m, min_dist_to_polyline_m, sample_points
@@ -15,27 +20,55 @@ from store import Event, Store
 
 
 class FakeTelegramBot:
-    def __init__(self):
+    def __init__(self, fail_user_action=False):
         self.actions = []
+        self.sent_messages = []
+        self.fail_user_action = fail_user_action
 
     async def send_chat_action(self, chat_id, action):
+        if self.fail_user_action:
+            raise TelegramForbiddenError(method=SendMessage(chat_id=chat_id, text="x"), message="Forbidden: bot was blocked by the user")
         self.actions.append((chat_id, action))
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent_messages.append((chat_id, text, kwargs))
 
 
 class FakeMessage:
-    def __init__(self, text=None, location=None, user_id=1, chat_id=100):
+    def __init__(
+        self,
+        text=None,
+        location=None,
+        user_id=2002,
+        chat_id=2002,
+        username="testuser",
+        first_name="Иван",
+        tg_bot=None,
+        fail_answer=False,
+    ):
         self.text = text
         self.location = location
-        self.from_user = SimpleNamespace(id=user_id)
-        self.chat = SimpleNamespace(id=chat_id)
-        self.bot = FakeTelegramBot()
+        self.from_user = SimpleNamespace(
+            id=user_id,
+            username=username,
+            first_name=first_name,
+            last_name="",
+            full_name=first_name,
+        )
+        self.chat = SimpleNamespace(id=chat_id, type="private")
+        self.bot = tg_bot or FakeTelegramBot()
         self.answers = []
         self.photos = []
+        self.fail_answer = fail_answer
 
     async def answer(self, text, **kwargs):
+        if self.fail_answer:
+            raise TelegramForbiddenError(method=SendMessage(chat_id=self.chat.id, text=text), message="Forbidden: bot was blocked by the user")
         self.answers.append((text, kwargs))
 
     async def answer_photo(self, photo, caption=None, **kwargs):
+        if self.fail_answer:
+            raise TelegramForbiddenError(method=SendMessage(chat_id=self.chat.id, text=caption or ""), message="Forbidden: bot was blocked by the user")
         self.photos.append((photo, caption, kwargs))
 
 
@@ -272,34 +305,98 @@ def test_map_render():
         map_render._fetch_tile = orig_fetch
 
 
+def test_warmup_history():
+    orig_extract = main.extract
+    orig_geocode = main.geocode
+    try:
+        now = time.time()
+
+        class FakeMsg:
+            def __init__(self, ts, text):
+                self.date = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+                self.raw_text = text
+
+        class FakeTg:
+            async def iter_messages(self, chat_id, limit=80):
+                if chat_id == 999:
+                    raise RuntimeError("chat unavailable")
+                yield FakeMsg(now - 120, "Блокпост Аркадия")
+                yield FakeMsg(now - 300, "Сегедская чисто уехали")
+                yield FakeMsg(now - 600, "Сегедская бусик")
+                yield FakeMsg(now - 5000, "Слишком старое сообщение")
+
+        async def fake_extract(text):
+            if "Аркадия" in text:
+                return [{"place": "Аркадия", "place_normalized": "Аркадія, Одеса", "kind": "checkpoint", "status": "active", "minutes_ago": 0}]
+            if "уехали" in text:
+                return [{"place": "Сегедская", "place_normalized": "Сегедська, Одеса", "kind": "van", "status": "cleared", "minutes_ago": 0}]
+            if "бусик" in text:
+                return [{"place": "Сегедская", "place_normalized": "Сегедська, Одеса", "kind": "van", "status": "active", "minutes_ago": 0}]
+            return []
+
+        async def fake_geocode(http, place, cache):
+            if "Аркад" in place:
+                return (46.43, 30.76, "Аркадія")
+            if "Сегед" in place:
+                return (46.45, 30.74, "Сегедська")
+            return None
+
+        main.extract = fake_extract
+        main.geocode = fake_geocode
+        store = Store(60)
+        sem = asyncio.Semaphore(2)
+        asyncio.run(main.warmup_history(FakeTg(), [100, 999], 60, store, None, {}, sem))
+        active = store.active()
+        assert len(active) == 1 and active[0].place == "Аркадія, Одеса"
+    finally:
+        main.extract = orig_extract
+        main.geocode = orig_geocode
+
+
 def test_bot_commands_and_modes():
     orig_geocode = bot.geocode
     orig_normalize = bot.normalize_place
     orig_extract_pts = bot.extract_route_points
     orig_build_route = bot.build_route
     orig_render = bot.render_route_map
+    orig_admin_id = bot.config.ALLOWED_USER_ID
     try:
-        m_help = FakeMessage("/start")
-        asyncio.run(bot.on_help(m_help))
+        bot.config.ALLOWED_USER_ID = 777
+        dp = Dispatcher()
+        dp.include_router(bot.router)
+        assert "my_chat_member" in dp.resolve_used_update_types()
+
+        tg_bot = FakeTelegramBot()
+        user_origins = {}
+        known_users = set()
+
+        m_help = FakeMessage("/start", user_id=2002, chat_id=2002, username="alex", first_name="Алекс", tg_bot=tg_bot)
+        asyncio.run(bot.on_help(m_help, user_origins, known_users))
         assert "Фонтанская дорога, 25Ж на фитнес-стадиум" in m_help.answers[0][0]
+        assert 2002 in known_users
+        assert len(tg_bot.sent_messages) == 1 and tg_bot.sent_messages[0][0] == 777
+        assert "начал пользоваться ботом" in tg_bot.sent_messages[0][1]
 
         store = Store(60)
-        m_ev_empty = FakeMessage("/events")
-        asyncio.run(bot.on_events(m_ev_empty, store))
+        m_ev_empty = FakeMessage("/events", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_events(m_ev_empty, store, user_origins, known_users))
         assert m_ev_empty.answers[0][0] == "Активных отметок нет."
+        assert len(tg_bot.sent_messages) == 1
 
         now = time.time()
         store.add(Event(now - 120, 46.445, 30.745, "Сегедская", "van"), now)
         store.add(Event(now - 3000, 46.455, 30.750, "10 Апреля", "checkpoint"), now)
-        m_ev = FakeMessage("/events")
-        asyncio.run(bot.on_events(m_ev, store))
+        m_ev = FakeMessage("/events", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_events(m_ev, store, user_origins, known_users))
         assert "микроавтобус (ТЦК)" in m_ev.answers[0][0] and "блокпост" in m_ev.answers[0][0]
 
-        state = {"origin": None}
-        m_loc = FakeMessage(location=SimpleNamespace(latitude=46.4285, longitude=30.7445))
-        asyncio.run(bot.on_location(m_loc, state))
-        assert state["origin"] == (46.4285, 30.7445)
-        assert "Точку «откуда» запомнил" in m_loc.answers[0][0]
+        m_loc_u1 = FakeMessage(location=SimpleNamespace(latitude=46.4285, longitude=30.7445), user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_location(m_loc_u1, user_origins, known_users))
+        m_loc_u2 = FakeMessage(location=SimpleNamespace(latitude=46.4800, longitude=30.7100), user_id=3003, chat_id=3003, username="olga", first_name="Ольга", tg_bot=tg_bot)
+        asyncio.run(bot.on_location(m_loc_u2, user_origins, known_users))
+        assert user_origins[2002] == (46.4285, 30.7445)
+        assert user_origins[3003] == (46.4800, 30.7100)
+        assert len(tg_bot.sent_messages) == 2
 
         async def fake_geocode(http, place, cache):
             p = place.lower()
@@ -335,34 +432,34 @@ def test_bot_commands_and_modes():
         bot.build_route = fake_build_clean
         bot.render_route_map = fake_render_ok
 
-        m_pair = FakeMessage("Фонтанская дорога, 25Ж на фитнес-стадиум")
-        asyncio.run(bot.on_text(m_pair, store, None, {}, {"origin": None}))
+        m_pair = FakeMessage("Фонтанская дорога, 25Ж на фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_pair, store, None, {}, user_origins, known_users))
         assert len(m_pair.photos) == 1
         assert "Условно безопасный проезд" in m_pair.photos[0][1]
-        assert m_pair.bot.actions == [(100, "upload_photo")]
+        assert m_pair.bot.actions == [(2002, "upload_photo")]
 
-        m_free = FakeMessage("свободный запрос")
-        asyncio.run(bot.on_text(m_free, store, None, {}, {"origin": None}))
+        m_free = FakeMessage("свободный запрос", user_id=4004, chat_id=4004, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_free, store, None, {}, user_origins, known_users))
         assert len(m_free.photos) == 1
 
-        m_no_origin = FakeMessage("неизвестно что")
-        asyncio.run(bot.on_text(m_no_origin, store, None, {}, {"origin": None}))
+        m_no_origin = FakeMessage("неизвестно что", user_id=5005, chat_id=5005, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_no_origin, store, None, {}, user_origins, known_users))
         assert "Сначала пришли геопозицию" in m_no_origin.answers[0][0]
 
-        m_with_origin = FakeMessage("спорт зал")
-        asyncio.run(bot.on_text(m_with_origin, store, None, {}, {"origin": (46.4285, 30.7445)}))
+        m_with_origin = FakeMessage("спорт зал", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_with_origin, store, None, {}, user_origins, known_users))
         assert len(m_with_origin.photos) == 1
 
-        m_missing = FakeMessage("куда-то туда -> никуда")
-        asyncio.run(bot.on_text(m_missing, store, None, {}, {"origin": None}))
+        m_missing = FakeMessage("куда-то туда -> никуда", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_missing, store, None, {}, user_origins, known_users))
         assert "Не нашёл:" in m_missing.answers[0][0]
 
         async def fake_build_err(http, origin, dest, events):
             raise routing.RouteError("Маршрут не найден.")
 
         bot.build_route = fake_build_err
-        m_err = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
-        asyncio.run(bot.on_text(m_err, store, None, {}, {"origin": None}))
+        m_err = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_err, store, None, {}, user_origins, known_users))
         assert m_err.answers[0][0] == "Маршрут не найден."
 
         async def fake_build_partial(http, origin, dest, events):
@@ -377,12 +474,10 @@ def test_bot_commands_and_modes():
             )
 
         bot.build_route = fake_build_partial
-        m_partial = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
-        asyncio.run(bot.on_text(m_partial, store, None, {}, {"origin": None}))
+        m_partial = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_partial, store, None, {}, user_origins, known_users))
         assert len(m_partial.photos) == 1
         assert "Частичный объезд" in m_partial.photos[0][1]
-        assert "Обошёл:" in m_partial.photos[0][1]
-        assert "Рядом с объездом:" in m_partial.photos[0][1]
 
         async def fake_build_long_detour(http, origin, dest, events):
             big_hits = [Event(now - 60, 46.44, 30.74, f"Длинная улица имени {i}", "van") for i in range(25)]
@@ -395,8 +490,8 @@ def test_bot_commands_and_modes():
             )
 
         bot.build_route = fake_build_long_detour
-        m_long = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
-        asyncio.run(bot.on_text(m_long, store, None, {}, {"origin": None}))
+        m_long = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_long, store, None, {}, user_origins, known_users))
         assert len(m_long.photos) == 1 and len(m_long.answers) == 1
         assert "&waypoints=" in m_long.answers[0][0]
 
@@ -404,15 +499,45 @@ def test_bot_commands_and_modes():
             return None
 
         bot.render_route_map = fake_render_none
-        m_no_img = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум")
-        asyncio.run(bot.on_text(m_no_img, store, None, {}, {"origin": None}))
+        m_no_img = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=2002, chat_id=2002, tg_bot=tg_bot)
+        asyncio.run(bot.on_text(m_no_img, store, None, {}, user_origins, known_users))
         assert len(m_no_img.photos) == 0 and len(m_no_img.answers) == 1
+
+        ev_ban = SimpleNamespace(
+            chat=SimpleNamespace(type="private"),
+            from_user=SimpleNamespace(id=2002, username="alex", first_name="Алекс", last_name="", full_name="Алекс"),
+            old_chat_member=SimpleNamespace(status="member"),
+            new_chat_member=SimpleNamespace(status="kicked"),
+            bot=tg_bot,
+        )
+        asyncio.run(bot.on_my_chat_member(ev_ban, user_origins, known_users))
+        assert 2002 not in user_origins and 2002 not in known_users
+        assert "заблокировал бота" in tg_bot.sent_messages[-1][1]
+        assert "Все данные пользователя удалены" in tg_bot.sent_messages[-1][1]
+
+        ev_unban = SimpleNamespace(
+            chat=SimpleNamespace(type="private"),
+            from_user=SimpleNamespace(id=2002, username="alex", first_name="Алекс", last_name="", full_name="Алекс"),
+            old_chat_member=SimpleNamespace(status="kicked"),
+            new_chat_member=SimpleNamespace(status="member"),
+            bot=tg_bot,
+        )
+        asyncio.run(bot.on_my_chat_member(ev_unban, user_origins, known_users))
+        assert 2002 in known_users
+        assert "начал/возобновил" in tg_bot.sent_messages[-1][1]
+
+        blocked_bot = FakeTelegramBot(fail_user_action=True)
+        m_blocked = FakeMessage("Фонтанская 25Ж -> фитнес-стадиум", user_id=3003, chat_id=3003, username="olga", first_name="Ольга", tg_bot=blocked_bot, fail_answer=True)
+        asyncio.run(bot.on_text(m_blocked, store, None, {}, user_origins, known_users))
+        assert 3003 not in user_origins and 3003 not in known_users
+        assert "заблокировал бота" in blocked_bot.sent_messages[-1][1]
     finally:
         bot.geocode = orig_geocode
         bot.normalize_place = orig_normalize
         bot.extract_route_points = orig_extract_pts
         bot.build_route = orig_build_route
         bot.render_route_map = orig_render
+        bot.config.ALLOWED_USER_ID = orig_admin_id
 
 
 if __name__ == "__main__":

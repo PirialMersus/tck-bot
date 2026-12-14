@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 
 import httpx
 from aiohttp import web
@@ -23,8 +24,10 @@ log = logging.getLogger("main")
 
 async def start_health_server():
     app = web.Application()
+
     async def ok(_request):
         return web.Response(text="ok")
+
     app.router.add_get("/", ok)
     app.router.add_get("/health", ok)
     runner = web.AppRunner(app)
@@ -34,41 +37,77 @@ async def start_health_server():
     await site.start()
 
 
+async def process_group_message(text: str, msg_ts: float, store: Store, http, cache: dict, sem: asyncio.Semaphore):
+    clean_text = (text or "").strip()
+    if len(clean_text) < 4:
+        return
+    async with sem:
+        items = await extract(clean_text)
+    for it in items:
+        pos = await geocode(http, it["place_normalized"], cache) or await geocode(http, it["place"], cache)
+        if not pos:
+            log.info("место не найдено")
+            continue
+        lat, lon, _ = pos
+        if it["status"] == "cleared":
+            log.info("снято отметок: %d", store.remove_near(lat, lon, 300))
+            continue
+        added = store.add(Event(msg_ts - it["minutes_ago"] * 60, lat, lon, it["place_normalized"], it["kind"]))
+        log.info("отметка %s", "добавлена" if added else "обновлена/пропущена")
+
+
+async def warmup_history(
+    tg,
+    groups: list[int],
+    ttl_minutes: int,
+    store: Store,
+    http,
+    cache: dict,
+    sem: asyncio.Semaphore,
+    limit_per_group: int = 80,
+):
+    cutoff = time.time() - ttl_minutes * 60
+    collected = []
+    for chat_id in groups:
+        try:
+            async for msg in tg.iter_messages(chat_id, limit=limit_per_group):
+                if not msg.date:
+                    continue
+                ts = msg.date.timestamp()
+                if ts < cutoff:
+                    break
+                text = (getattr(msg, "raw_text", None) or getattr(msg, "text", None) or "").strip()
+                if len(text) >= 4:
+                    collected.append((ts, text))
+        except Exception as exc:
+            log.warning("warmup_history error for %s: %s", chat_id, type(exc).__name__)
+
+    collected.sort(key=lambda item: item[0])
+    for ts, text in collected:
+        await process_group_message(text, ts, store, http, cache, sem)
+    log.info("прогрев истории завершён: сообщений=%d, активных отметок=%d", len(collected), len(store.active()))
+
+
 async def main():
     if not config.GROUPS:
         raise SystemExit("В GROUPS нет ни одной группы. Запусти list_groups.py и впиши id.")
-    if not config.ALLOWED_USER_ID:
-        raise SystemExit("Укажи ALLOWED_USER_ID: бот отвечает только владельцу.")
 
     http = httpx.AsyncClient()
     store = Store(config.TTL_MINUTES)
     cache: dict = {}
     sem = asyncio.Semaphore(3)
+    user_origins: dict[int, tuple[float, float]] = {}
+    known_users: set[int] = set()
 
     tg = TelegramClient(StringSession(config.TG_SESSION), config.TG_API_ID, config.TG_API_HASH)
     await tg.connect()
     if not await tg.is_user_authorized():
         raise SystemExit("Сессия Telegram недействительна. Создай новую: python make_session.py")
-    await tg.get_dialogs()  # прогреваем кэш, чтобы Telethon узнал группы по id
+    await tg.get_dialogs()
+    await warmup_history(tg, config.GROUPS, config.TTL_MINUTES, store, http, cache, sem)
 
     async def on_message(ev):
-        text = (ev.raw_text or "").strip()
-        if len(text) < 4:
-            return
-        async with sem:
-            items = await extract(text)
-        base_ts = ev.message.date.timestamp()
-        for it in items:
-            pos = await geocode(http, it["place_normalized"], cache) or await geocode(http, it["place"], cache)
-            if not pos:
-                log.info("место не найдено")
-                continue
-            lat, lon, _ = pos
-            if it["status"] == "cleared":
-                log.info("снято отметок: %d", store.remove_near(lat, lon, 300))
-                continue
-            added = store.add(Event(base_ts - it["minutes_ago"] * 60, lat, lon, it["place_normalized"], it["kind"]))
-            log.info("отметка %s", "добавлена" if added else "обновлена/пропущена")
+        await process_group_message(ev.raw_text or "", ev.message.date.timestamp(), store, http, cache, sem)
 
     tg.add_event_handler(on_message, events.NewMessage(chats=config.GROUPS, incoming=True))
 
@@ -78,7 +117,13 @@ async def main():
         BotCommand(command="events", description="Активные отметки"),
         BotCommand(command="help", description="Помощь"),
     ])
-    dp = Dispatcher(store=store, http=http, cache=cache, state={"origin": None})
+    dp = Dispatcher(
+        store=store,
+        http=http,
+        cache=cache,
+        user_origins=user_origins,
+        known_users=known_users,
+    )
     dp.include_router(bot_module.router)
 
     await start_health_server()
