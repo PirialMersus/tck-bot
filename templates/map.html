@@ -671,26 +671,11 @@ if (typeof L === "undefined") {
   const map = L.map("map", { zoomControl: false }).setView([initCenter.lat, initCenter.lon], 12);
 
   let tileLayer = null;
-  function createTileLayer(lightTheme) {
-    const directUrl = lightTheme
-      ? "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-      : "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-    const layer = L.tileLayer(directUrl, {
-      maxZoom: 19,
-      subdomains: "abcd",
-      attribution: "&copy; OpenStreetMap &copy; CARTO"
+  function createTileLayer(_lightTheme) {
+    return L.tileLayer("/tiles/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      attribution: "&copy; OpenStreetMap"
     });
-    let switchedFallback = false;
-    layer.on("tileerror", () => {
-      if (switchedFallback) return;
-      switchedFallback = true;
-      if (map.hasLayer(layer)) map.removeLayer(layer);
-      tileLayer = L.tileLayer("/tiles/{z}/{x}/{y}.png", {
-        maxZoom: 18,
-        attribution: "&copy; OpenStreetMap"
-      }).addTo(map);
-    });
-    return layer;
   }
 
   tileLayer = createTileLayer(isInitialLight).addTo(map);
