@@ -649,10 +649,10 @@ async def warmup_history(
 
         for ch in batches:
             res_dict = await extract_batch(ch, http=http)
-            for idx_item, _ in ch:
-                extracted_map[idx_item] = res_dict.get(idx_item, [])
-            if len(batches) > 1:
-                await asyncio.sleep(1.0)
+            if res_dict:
+                for idx_item, _ in ch:
+                    extracted_map[idx_item] = res_dict.get(idx_item, [])
+            await asyncio.sleep(2.0)
 
     for idx, (ts, chat_id, msg_id, reply_to_id, text) in enumerate(collected):
         pre = extracted_map.get(idx)

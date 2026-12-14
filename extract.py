@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 
 import httpx
 
@@ -131,6 +132,8 @@ CONFIRM_REPLY_RE = re.compile(
 NEGATION_RE = re.compile(r"\b(?:не\s+чисто|не\s+уехали|не\s+снялись|не\s+пусто|ніби|вроде)\b", flags=re.IGNORECASE)
 
 _client: httpx.AsyncClient | None = None
+_gemini_lock = asyncio.Lock()
+_last_gemini_ts = 0.0
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -219,6 +222,7 @@ def clean(data: dict) -> list[dict]:
 
 
 async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> str | None:
+    global _last_gemini_ts
     client = http if http is not None else _get_client()
     models = [config.GEMINI_MODEL]
     for candidate_model in (config.GEMINI_FALLBACK_MODEL, "gemini-2.0-flash", "gemini-2.0-flash-lite"):
@@ -232,13 +236,20 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         for attempt in range(3):
             try:
+                async with _gemini_lock:
+                    now_mono = time.monotonic()
+                    slot_ts = max(now_mono, _last_gemini_ts + 3.5)
+                    wait = slot_ts - now_mono
+                    _last_gemini_ts = slot_ts
+                if wait > 0:
+                    await asyncio.sleep(wait)
                 resp = await client.post(url, headers=headers, json=payload)
                 status = getattr(resp, "status_code", 200)
                 if status == 404:
                     break
                 if status in {429, 500, 502, 503, 504}:
                     if attempt < 2:
-                        await asyncio.sleep(1.5 * (2**attempt))
+                        await asyncio.sleep(5.0 * (attempt + 1))
                         continue
                     break
                 resp.raise_for_status()
