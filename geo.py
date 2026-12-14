@@ -19,6 +19,36 @@ USER_AGENT = "OdesaRouteBot/1.0 (personal-telegram-bot)"
 COARSE_PELIAS_LAYERS = {"locality", "localadmin", "county", "macrocounty", "region", "macroregion", "country"}
 COARSE_ARCGIS_TYPES = {"Locality", "Admin1", "Admin2", "Admin3", "Country", ""}
 
+CASE_NORMALIZATIONS = (
+    (r"\bпарк[ауе]?\b", "парк"),
+    (r"\bсквер[ауе]?\b", "сквер"),
+    (r"\bпривоз[ауе]?\b", "Привоз"),
+    (r"\bвокзал[ауе]?\b", "вокзал"),
+    (r"\bстадион[ауе]?\b", "стадион"),
+    (r"\bрын(?:ок|ка|ку|ке)\b", "рынок"),
+    (r"\bпляж[ауе]?\b", "пляж"),
+    (r"\bмост[ауе]?\b", "мост"),
+    (r"\bаркади[ию]\b", "Аркадия"),
+    (r"\bмолдаванк[иуе]\b", "Молдаванка"),
+    (r"\bпересып[иь]\b", "Пересыпь"),
+    (r"\bулиц[ыуе]\b", "улица"),
+    (r"\bпереул(?:ок|ка|ку|ке)\b", "переулок"),
+    (r"\bпроспект[ауе]?\b", "проспект"),
+    (r"\bбульвар[ауе]?\b", "бульвар"),
+    (r"\bплощад[иь]\b", "площадь"),
+    (r"\bдорог[иуе]\b", "дорога"),
+)
+
+PLACE_TYPE_GROUPS = (
+    ({"парк", "парка", "парку", "парке"}, ("парк", "park")),
+    ({"сквер", "сквера", "скверу", "сквере"}, ("сквер", "square")),
+    ({"вокзал", "вокзала", "вокзалу", "вокзале"}, ("вокзал", "station")),
+    ({"стадион", "стадиона", "стадіон", "стадіона", "стадиону"}, ("стадіон", "стадион", "stadium")),
+    ({"пляж", "пляжа", "пляжу", "пляже"}, ("пляж", "beach")),
+    ({"мост", "моста", "мосту", "міст"}, ("міст", "мост", "bridge")),
+    ({"театр", "театра", "театру"}, ("театр", "theater", "theatre")),
+)
+
 _nominatim_lock = asyncio.Lock()
 _last_nominatim_ts = 0.0
 _nominatim_blocked_until = 0.0
@@ -86,16 +116,61 @@ def _in_city_bounds(lat: float, lon: float) -> bool:
     return haversine_m(lat, lon, config.CITY_LAT, config.CITY_LON) <= config.CITY_RADIUS_KM * 1500
 
 
-def _ru_to_uk_query(q: str) -> str:
+def _normalize_ru_cases(q: str) -> str:
     s = q
+    for pattern, repl in CASE_NORMALIZATIONS:
+        s = re.sub(pattern, repl, s, flags=re.IGNORECASE)
+    return s
+
+
+def _fold_cyrillic(text: str) -> str:
+    table = str.maketrans({"і": "и", "ї": "и", "ы": "и", "є": "е", "э": "е", "ё": "е", "ґ": "г"})
+    return (text or "").lower().translate(table)
+
+
+def _place_type_matches(query: str, label: str) -> bool:
+    tokens = re.findall(r"[а-яёіїєґa-z0-9]+", (query or "").lower())
+    token_set = set(tokens)
+    low_label = (label or "").lower()
+    matched_triggers: set[str] = set()
+    for triggers, required_terms in PLACE_TYPE_GROUPS:
+        hit = token_set & triggers
+        if hit:
+            if not any(term in low_label for term in required_terms):
+                return False
+            matched_triggers |= hit
+    if matched_triggers:
+        stop = matched_triggers | {
+            config.CITY_NAME.lower(),
+            "одеса",
+            "одесса",
+            "odesa",
+            "odessa",
+            "им",
+            "ім",
+            "имени",
+            "імені",
+        }
+        core_words = [t for t in tokens if len(t) >= 4 and not t.isdigit() and t not in stop]
+        if core_words:
+            folded_label = _fold_cyrillic(low_label)
+            if not any(_fold_cyrillic(w)[:4] in folded_label for w in core_words):
+                return False
+    return True
+
+
+def _ru_to_uk_query(q: str) -> str:
+    s = _normalize_ru_cases(q)
     s = re.sub(r"\b(?:улица|ул\.?)\b", "вулиця", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:переулок|пер\.?)\b", "провулок", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:площадь|пл\.?)\b", "площа", s, flags=re.IGNORECASE)
-    s = re.sub(r"цкая\b", "цька", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bШевченко\b", "Шевченка", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bФранко\b", "Франка", s, flags=re.IGNORECASE)
+    s = re.sub(r"цк(?:ая|ой|ую)\b", "цька", s, flags=re.IGNORECASE)
     s = re.sub(r"цкий\b", "цький", s, flags=re.IGNORECASE)
-    s = re.sub(r"ская\b", "ська", s, flags=re.IGNORECASE)
+    s = re.sub(r"ск(?:ая|ой|ую)\b", "ська", s, flags=re.IGNORECASE)
     s = re.sub(r"ский\b", "ський", s, flags=re.IGNORECASE)
-    s = re.sub(r"ная\b", "на", s, flags=re.IGNORECASE)
+    s = re.sub(r"н(?:ая|ую)\b", "на", s, flags=re.IGNORECASE)
     s = re.sub(r"ный\b", "ний", s, flags=re.IGNORECASE)
     return s
 
@@ -134,8 +209,11 @@ async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | No
         return None, f"Nominatim: {type(exc).__name__}"
     if not feats:
         return None, "Nominatim: пусто"
+    typed_feats = [item for item in feats if _place_type_matches(q, item.get("display_name", ""))]
+    if not typed_feats:
+        return None, "Nominatim: не найдено точно"
     f = min(
-        feats,
+        typed_feats,
         key=lambda item: haversine_m(float(item["lat"]), float(item["lon"]), config.CITY_LAT, config.CITY_LON),
     )
     lat, lon = float(f["lat"]), float(f["lon"])
@@ -172,7 +250,10 @@ async def _pelias_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
         lon, lat = float(coords[0]), float(coords[1])
         if not _in_city_bounds(lat, lon):
             continue
-        return (lat, lon, props.get("label") or props.get("name") or q), ""
+        label = props.get("label") or props.get("name") or q
+        if not _place_type_matches(q, label):
+            continue
+        return (lat, lon, label), ""
     return None, "Pelias: не найдено точно"
 
 
@@ -219,7 +300,10 @@ async def _arcgis_once(http, q: str) -> tuple[tuple[float, float, str] | None, s
         lat, lon = float(loc["y"]), float(loc["x"])
         if not _in_city_bounds(lat, lon):
             continue
-        return (lat, lon, cand.get("address") or q), ""
+        label = cand.get("address") or q
+        if not _place_type_matches(q, label):
+            continue
+        return (lat, lon, label), ""
     return None, "ArcGIS: не найдено точно"
 
 
@@ -235,7 +319,7 @@ async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None,
     return None, err
 
 
-async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+async def _photon_once(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
     params = {
         "q": q,
         "lat": config.CITY_LAT,
@@ -263,12 +347,26 @@ async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None,
         props = feat.get("properties") or {}
         label_parts = [props.get("name"), props.get("street"), props.get("housenumber"), props.get("city")]
         label = ", ".join(str(p) for p in label_parts if p) or q
+        if not _place_type_matches(q, label):
+            continue
         return (lat, lon, label), ""
     return None, "Photon: далеко от города"
 
 
+async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    res, err = await _photon_once(http, q)
+    if res is not None:
+        return res, ""
+    uk_q = _ru_to_uk_query(q)
+    if uk_q != q:
+        res_uk, _ = await _photon_once(http, uk_q)
+        if res_uk is not None:
+            return res_uk, ""
+    return None, err
+
+
 async def geocode_detailed(http, text, cache) -> tuple[tuple[float, float, str] | None, str]:
-    q = (text or "").strip()
+    q = _normalize_ru_cases((text or "").strip())
     if not q:
         return None, "пустой запрос"
     if config.CITY_NAME.lower() not in q.lower():

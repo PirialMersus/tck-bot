@@ -109,6 +109,11 @@ def test_geo():
     pts = sample_points(line, 3)
     assert len(pts) == 3 and pts[0][1] < pts[1][1] < pts[2][1]
     assert geo._ru_to_uk_query("улица Преображенская, 24") == "вулиця Преображенська, 24"
+    assert geo._ru_to_uk_query("парка Шевченко") == "парк Шевченка"
+    assert geo._normalize_ru_cases("от Привоза") == "от Привоз"
+    assert not geo._place_type_matches("парк Шевченко", "Шевченко, Odesa")
+    assert not geo._place_type_matches("парк Шевченко", "Савіцький парк, Odesa")
+    assert geo._place_type_matches("парк Шевченко", "Парк Шевченка, Odesa")
     assert sample_points([], 3) == []
     assert sample_points(line, 0) == []
     assert sample_points([[30.70, 46.48], [30.70, 46.48]], 3) == []
