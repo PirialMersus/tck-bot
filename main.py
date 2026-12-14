@@ -644,16 +644,15 @@ async def warmup_history(
             for idx, item in enumerate(collected)
             if should_analyze_message(item[4]) and item[3] is None
         ]
-        batch_size = 12
+        batch_size = 15
         batches = [batch_candidates[i : i + batch_size] for i in range(0, len(batch_candidates), batch_size)]
 
-        async def run_batch(chunk):
-            async with sem:
-                return await extract_batch(chunk, http=http)
-
-        batch_results = await asyncio.gather(*(run_batch(ch) for ch in batches))
-        for res_dict in batch_results:
-            extracted_map.update(res_dict)
+        for ch in batches:
+            res_dict = await extract_batch(ch, http=http)
+            for idx_item, _ in ch:
+                extracted_map[idx_item] = res_dict.get(idx_item, [])
+            if len(batches) > 1:
+                await asyncio.sleep(1.0)
 
     for idx, (ts, chat_id, msg_id, reply_to_id, text) in enumerate(collected):
         pre = extracted_map.get(idx)

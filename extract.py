@@ -221,8 +221,9 @@ def clean(data: dict) -> list[dict]:
 async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> str | None:
     client = http if http is not None else _get_client()
     models = [config.GEMINI_MODEL]
-    if config.GEMINI_FALLBACK_MODEL and config.GEMINI_FALLBACK_MODEL != config.GEMINI_MODEL:
-        models.append(config.GEMINI_FALLBACK_MODEL)
+    for candidate_model in (config.GEMINI_FALLBACK_MODEL, "gemini-2.0-flash", "gemini-2.0-flash-lite"):
+        if candidate_model and candidate_model not in models:
+            models.append(candidate_model)
 
     headers = {"x-goog-api-key": config.GEMINI_API_KEY} if config.GEMINI_API_KEY else {}
     last_exc: Exception | None = None
@@ -233,9 +234,11 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
             try:
                 resp = await client.post(url, headers=headers, json=payload)
                 status = getattr(resp, "status_code", 200)
+                if status == 404:
+                    break
                 if status in {429, 500, 502, 503, 504}:
                     if attempt < 2:
-                        await asyncio.sleep(0.8 * (2**attempt))
+                        await asyncio.sleep(1.5 * (2**attempt))
                         continue
                     break
                 resp.raise_for_status()
@@ -245,8 +248,10 @@ async def _post_gemini(payload: dict, http: httpx.AsyncClient | None = None) -> 
             except Exception as exc:
                 last_exc = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status == 404:
+                    break
                 if status in {429, 500, 502, 503, 504} and attempt < 2:
-                    await asyncio.sleep(0.8 * (2**attempt))
+                    await asyncio.sleep(1.5 * (2**attempt))
                     continue
                 if status in {429, 503}:
                     break
