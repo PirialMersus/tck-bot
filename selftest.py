@@ -807,17 +807,36 @@ def test_bot_ui_and_menu():
             )
             await dp.feed_update(mock_bot, upd_events_with_data)
 
-            app = main.create_web_app(store)
+            class FakeAssetHttp:
+                async def get(self, url, **kwargs):
+                    if url.endswith("leaflet.css"):
+                        return SimpleNamespace(status_code=200, content=b".leaflet-container{}")
+                    if url.endswith("leaflet.js") or url.endswith("leaflet.min.js"):
+                        return SimpleNamespace(status_code=200, content=b"window.L={};")
+                    if url.endswith(".png"):
+                        return SimpleNamespace(status_code=200, content=b"\x89PNG\r\n\x1a\n")
+                    return SimpleNamespace(status_code=404, content=b"")
+
+            main._asset_cache.clear()
+            app = main.create_web_app(store, http=FakeAssetHttp())
             async with TestClient(TestServer(app)) as client:
                 r_map = await client.get("/map")
                 assert r_map.status == 200
                 html_text = await r_map.text()
-                assert "leaflet" in html_text and "/api/events" in html_text
+                assert "/assets/leaflet.js" in html_text and "/tiles/{z}/{x}/{y}.png" in html_text
+                assert "Блокпост 10 Апреля" in html_text
                 r_api = await client.get("/api/events")
                 assert r_api.status == 200
                 data = await r_api.json()
                 assert len(data["events"]) == 2
+                r_js = await client.get("/assets/leaflet.js")
+                assert r_js.status == 200 and b"window.L" in await r_js.read()
+                r_css = await client.get("/assets/leaflet.css")
+                assert r_css.status == 200
+                r_tile = await client.get("/tiles/12/2397/1442.png")
+                assert r_tile.status == 200
         finally:
+            main._asset_cache.clear()
             bot.render_events_map = orig_render_events
             bot.router._parent_router = prev_parent
             bot.config.ALLOWED_USER_ID = prev_admin_id

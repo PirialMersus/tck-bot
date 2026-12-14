@@ -13,7 +13,7 @@ import bot as bot_module
 import config
 from extract import extract
 from geo import geocode
-from map_render import build_interactive_map_html
+from map_render import build_interactive_map_html, fetch_tile_bytes
 from store import Event, Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -27,50 +27,129 @@ def _format_age(ts: float, now: float) -> str:
     return f"{mins} мин назад" if mins < 60 else f"{mins // 60} ч {mins % 60} мин назад"
 
 
-def create_web_app(store: Store | None = None) -> web.Application:
+LEAFLET_ASSETS = {
+    "leaflet.css": (
+        "text/css",
+        (
+            "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css",
+            "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css",
+            "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css",
+        ),
+    ),
+    "leaflet.js": (
+        "application/javascript",
+        (
+            "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js",
+            "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js",
+            "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",
+        ),
+    ),
+}
+_asset_cache: dict[str, bytes] = {}
+
+
+def _events_payload(store: Store | None) -> dict:
+    now = time.time()
+    items = (
+        store.active_overview(now)
+        if store is not None and hasattr(store, "active_overview")
+        else (store.active(now) if store is not None else [])
+    )
+    return {
+        "updated_at": int(now),
+        "radius_m": config.AVOID_RADIUS_M,
+        "center": {"lat": config.CITY_LAT, "lon": config.CITY_LON},
+        "events": [
+            {
+                "lat": ev.lat,
+                "lon": ev.lon,
+                "place": ev.place,
+                "kind": ev.kind,
+                "minutes_ago": max(0, int((now - ev.ts) // 60)),
+                "age_text": _format_age(ev.ts, now),
+            }
+            for ev in items
+        ],
+    }
+
+
+async def _fetch_leaflet_asset(http, name: str) -> bytes | None:
+    if name in _asset_cache:
+        return _asset_cache[name]
+    spec = LEAFLET_ASSETS.get(name)
+    if spec is None or http is None:
+        return None
+    for url in spec[1]:
+        try:
+            resp = await http.get(url, timeout=10)
+            if resp.status_code == 200 and resp.content:
+                _asset_cache[name] = resp.content
+                return resp.content
+        except Exception:
+            continue
+    return None
+
+
+def create_web_app(store: Store | None = None, http=None) -> web.Application:
     app = web.Application()
-    map_html = build_interactive_map_html()
 
     async def ok(_request):
         return web.Response(text="ok")
 
     async def interactive_map(_request):
+        html = build_interactive_map_html(_events_payload(store))
         return web.Response(
-            text=map_html,
+            text=html,
             content_type="text/html",
             headers={"Cache-Control": "no-store"},
         )
 
     async def api_events(_request):
-        now = time.time()
-        items = store.active_overview(now) if store is not None and hasattr(store, "active_overview") else (store.active(now) if store is not None else [])
-        payload = {
-            "updated_at": int(now),
-            "radius_m": config.AVOID_RADIUS_M,
-            "center": {"lat": config.CITY_LAT, "lon": config.CITY_LON},
-            "events": [
-                {
-                    "lat": ev.lat,
-                    "lon": ev.lon,
-                    "place": ev.place,
-                    "kind": ev.kind,
-                    "minutes_ago": max(0, int((now - ev.ts) // 60)),
-                    "age_text": _format_age(ev.ts, now),
-                }
-                for ev in items
-            ],
-        }
-        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+        return web.json_response(_events_payload(store), headers={"Cache-Control": "no-store"})
+
+    async def asset_handler(request):
+        name = request.match_info.get("name", "")
+        spec = LEAFLET_ASSETS.get(name)
+        if spec is None:
+            raise web.HTTPNotFound()
+        data = await _fetch_leaflet_asset(http, name)
+        if data is None:
+            raise web.HTTPServiceUnavailable(text="Asset unavailable")
+        return web.Response(
+            body=data,
+            content_type=spec[0],
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    async def tile_handler(request):
+        try:
+            z = int(request.match_info["z"])
+            x = int(request.match_info["x"])
+            y = int(request.match_info["y"])
+        except (KeyError, ValueError):
+            raise web.HTTPBadRequest()
+        if not (0 <= z <= 19):
+            raise web.HTTPBadRequest()
+        raw = await fetch_tile_bytes(http, z, x, y)
+        if raw is None:
+            raise web.HTTPNotFound()
+        return web.Response(
+            body=raw,
+            content_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     app.router.add_get("/", ok)
     app.router.add_get("/health", ok)
     app.router.add_get("/map", interactive_map)
     app.router.add_get("/api/events", api_events)
+    app.router.add_get("/assets/{name}", asset_handler)
+    app.router.add_get("/tiles/{z}/{x}/{y}.png", tile_handler)
     return app
 
 
-async def start_health_server(store: Store | None = None):
-    app = create_web_app(store)
+async def start_health_server(store: Store | None = None, http=None):
+    app = create_web_app(store, http)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", 8080))
@@ -163,7 +242,7 @@ async def main():
     )
     dp.include_router(bot_module.router)
 
-    await start_health_server(store)
+    await start_health_server(store, http)
     log.info("запущено: слежу за %d групп(ами)", len(config.GROUPS))
     await asyncio.gather(tg.run_until_disconnected(), dp.start_polling(bot))
 

@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import logging
 import math
 import re
@@ -114,7 +115,9 @@ def _choose_zoom_and_center(points: list[tuple[float, float]], max_zoom: int = 1
     return z, (x1 + x2) / 2.0, (y1 + y2) / 2.0 - 12.0
 
 
-async def _fetch_tile(http, z: int, x: int, y: int) -> Image.Image | None:
+async def fetch_tile_bytes(http, z: int, x: int, y: int) -> bytes | None:
+    if http is None:
+        return None
     n = 1 << z
     wrapped_x = x % n
     if y < 0 or y >= n:
@@ -123,10 +126,7 @@ async def _fetch_tile(http, z: int, x: int, y: int) -> Image.Image | None:
     cached = _tile_cache.get(key)
     if cached is not None:
         _tile_cache.move_to_end(key)
-        try:
-            return Image.open(io.BytesIO(cached)).convert("RGBA")
-        except Exception:
-            _tile_cache.pop(key, None)
+        return cached
 
     async with _tile_sem:
         for template in TILE_URLS:
@@ -134,15 +134,26 @@ async def _fetch_tile(http, z: int, x: int, y: int) -> Image.Image | None:
             try:
                 resp = await http.get(url, headers=TILE_HEADERS, timeout=10)
                 if resp.status_code == 200 and resp.content:
-                    img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
                     _tile_cache[key] = resp.content
                     _tile_cache.move_to_end(key)
                     while len(_tile_cache) > 512:
                         _tile_cache.popitem(last=False)
-                    return img
+                    return resp.content
             except Exception:
                 continue
     return None
+
+
+async def _fetch_tile(http, z: int, x: int, y: int) -> Image.Image | None:
+    raw = await fetch_tile_bytes(http, z, x, y)
+    if raw is None:
+        return None
+    try:
+        return Image.open(io.BytesIO(raw)).convert("RGBA")
+    except Exception:
+        n = 1 << z
+        _tile_cache.pop((z, x % n, y), None)
+        return None
 
 
 async def _build_basemap(http, zoom: int, top_left_wx: float, top_left_wy: float) -> Image.Image | None:
@@ -560,25 +571,27 @@ async def render_events_map(
         return None
 
 
-def build_interactive_map_html() -> str:
+def build_interactive_map_html(initial_payload: dict | None = None) -> str:
+    initial_json = json.dumps(initial_payload, ensure_ascii=False).replace("</", "<\\/") if initial_payload is not None else "null"
     return """<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Карта активных отметок</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="/assets/leaflet.css">
+<script src="https://telegram.org/js/telegram-web-app.js" async></script>
+<script src="/assets/leaflet.js"></script>
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; }
-  body { display: flex; flex-direction: column; height: 100dvh; }
-  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; background: #0f172a; border-bottom: 1px solid #1e293b; z-index: 1000; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; }
+  body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; background: #0f172a; border-bottom: 1px solid #1e293b; z-index: 1000; flex: 0 0 auto; }
   .stats { font-size: 13px; color: #cbd5e1; font-weight: 600; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
   .btn { border: 1px solid #334155; background: #1e293b; color: #e2e8f0; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
   .btn.active { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
-  #map { flex: 1; width: 100%; }
+  .map-wrap { position: relative; flex: 1 1 auto; min-height: 240px; width: 100%; }
+  #map { position: absolute; inset: 0; background: #1e293b; }
   .marker-badge { width: 26px; height: 26px; border-radius: 50%; border: 2px solid #ffffff; color: #ffffff; font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.45); }
   .marker-tck { background: #dc2626; }
   .marker-bp { background: #7e22ce; border-radius: 6px; transform: rotate(45deg); }
@@ -596,105 +609,125 @@ def build_interactive_map_html() -> str:
     <button class="btn" id="refreshBtn">↻</button>
   </div>
 </div>
-<div id="map"></div>
+<div class="map-wrap"><div id="map"></div></div>
 <script>
-const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
+const INITIAL_DATA = __INITIAL_DATA__;
+const statsEl = document.getElementById("stats");
 
-const map = L.map("map", { zoomControl: true }).setView([46.4825, 30.7233], 12);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 18,
-  attribution: "&copy; OpenStreetMap"
-}).addTo(map);
-
-const layerGroup = L.layerGroup().addTo(map);
-let currentFilter = "all";
-let lastData = null;
-let initialFitted = false;
-
-function kindLabel(kind) {
-  if (kind === "checkpoint") return "Блокпост";
-  if (kind === "patrol") return "Патруль (ТЦК)";
-  return "Микроавтобус (ТЦК)";
-}
-
-function escapeHtml(value) {
-  return String(value || "").replace(/[&<>"']/g, (ch) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
-  })[ch]);
-}
-
-function renderMarkers() {
-  if (!lastData) return;
-  layerGroup.clearLayers();
-  const radius = lastData.radius_m || 350;
-  const center = lastData.center || { lat: 46.4825, lon: 30.7233 };
-  const all = lastData.events || [];
-  const filtered = all.filter((ev) => {
-    if (currentFilter === "checkpoint") return ev.kind === "checkpoint";
-    if (currentFilter === "tck") return ev.kind !== "checkpoint";
-    return true;
-  });
-
-  const tckCount = all.filter((e) => e.kind !== "checkpoint").length;
-  const bpCount = all.filter((e) => e.kind === "checkpoint").length;
-  document.getElementById("stats").textContent = "Отметок: " + filtered.length + " (ТЦК " + tckCount + ", БП " + bpCount + ")";
-
-  const cityPoints = [];
-  const allPoints = [];
-
-  filtered.forEach((ev) => {
-    const isBp = ev.kind === "checkpoint";
-    const color = isBp ? "#7e22ce" : "#dc2626";
-    L.circle([ev.lat, ev.lon], {
-      radius: radius,
-      color: color,
-      weight: 1.5,
-      opacity: 0.65,
-      fillColor: color,
-      fillOpacity: 0.16
-    }).addTo(layerGroup);
-
-    const html = isBp ? "<div class='marker-badge marker-bp'><span>Б</span></div>" : "<div class='marker-badge marker-tck'>Т</div>";
-    const icon = L.divIcon({ className: "", html: html, iconSize: [26, 26], iconAnchor: [13, 13] });
-    const popup = "<b>" + escapeHtml(kindLabel(ev.kind)) + "</b><br>" + escapeHtml(ev.place) + "<br><span style='color:#475569'>" + escapeHtml(ev.age_text) + "</span>";
-    L.marker([ev.lat, ev.lon], { icon: icon }).bindPopup(popup).addTo(layerGroup);
-
-    const pt = [ev.lat, ev.lon];
-    allPoints.push(pt);
-    const dLat = (ev.lat - center.lat) * 111.0;
-    const dLon = (ev.lon - center.lon) * 76.0;
-    if (Math.hypot(dLat, dLon) <= 14) cityPoints.push(pt);
-  });
-
-  if (!initialFitted && allPoints.length > 0) {
-    const target = cityPoints.length >= 2 ? cityPoints : allPoints;
-    map.fitBounds(L.latLngBounds(target).pad(0.12), { maxZoom: 14 });
-    initialFitted = true;
+window.addEventListener("error", (e) => {
+  if (statsEl && !window.__MAP_READY__) {
+    statsEl.textContent = "Ошибка карты: " + (e.message || "неизвестно");
   }
-}
-
-async function loadEvents() {
-  try {
-    const resp = await fetch("/api/events", { cache: "no-store" });
-    lastData = await resp.json();
-    renderMarkers();
-  } catch (err) {
-    document.getElementById("stats").textContent = "Ошибка загрузки отметок";
-  }
-}
-
-document.querySelectorAll(".btn[data-filter]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".btn[data-filter]").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    currentFilter = btn.dataset.filter;
-    renderMarkers();
-  });
 });
 
-document.getElementById("refreshBtn").addEventListener("click", loadEvents);
-loadEvents();
+try {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+} catch (err) {}
+
+if (typeof L === "undefined") {
+  statsEl.textContent = "Не удалось загрузить библиотеку карты";
+} else {
+  const map = L.map("map", { zoomControl: true }).setView([46.4825, 30.7233], 12);
+  L.tileLayer("/tiles/{z}/{x}/{y}.png", {
+    maxZoom: 18,
+    attribution: "&copy; OpenStreetMap"
+  }).addTo(map);
+  window.__MAP_READY__ = true;
+
+  const layerGroup = L.layerGroup().addTo(map);
+  let currentFilter = "all";
+  let lastData = INITIAL_DATA;
+  let initialFitted = false;
+
+  function kindLabel(kind) {
+    if (kind === "checkpoint") return "Блокпост";
+    if (kind === "patrol") return "Патруль (ТЦК)";
+    return "Микроавтобус (ТЦК)";
+  }
+
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  function renderMarkers() {
+    if (!lastData) return;
+    layerGroup.clearLayers();
+    const radius = lastData.radius_m || 350;
+    const center = lastData.center || { lat: 46.4825, lon: 30.7233 };
+    const all = lastData.events || [];
+    const filtered = all.filter((ev) => {
+      if (currentFilter === "checkpoint") return ev.kind === "checkpoint";
+      if (currentFilter === "tck") return ev.kind !== "checkpoint";
+      return true;
+    });
+
+    const tckCount = all.filter((e) => e.kind !== "checkpoint").length;
+    const bpCount = all.filter((e) => e.kind === "checkpoint").length;
+    statsEl.textContent = "Отметок: " + filtered.length + " (ТЦК " + tckCount + ", БП " + bpCount + ")";
+
+    const cityPoints = [];
+    const allPoints = [];
+
+    filtered.forEach((ev) => {
+      const isBp = ev.kind === "checkpoint";
+      const color = isBp ? "#7e22ce" : "#dc2626";
+      L.circle([ev.lat, ev.lon], {
+        radius: radius,
+        color: color,
+        weight: 1.5,
+        opacity: 0.65,
+        fillColor: color,
+        fillOpacity: 0.16
+      }).addTo(layerGroup);
+
+      const html = isBp ? "<div class='marker-badge marker-bp'><span>Б</span></div>" : "<div class='marker-badge marker-tck'>Т</div>";
+      const icon = L.divIcon({ className: "", html: html, iconSize: [26, 26], iconAnchor: [13, 13] });
+      const popup = "<b>" + escapeHtml(kindLabel(ev.kind)) + "</b><br>" + escapeHtml(ev.place) + "<br><span style='color:#475569'>" + escapeHtml(ev.age_text) + "</span>";
+      L.marker([ev.lat, ev.lon], { icon: icon }).bindPopup(popup).addTo(layerGroup);
+
+      const pt = [ev.lat, ev.lon];
+      allPoints.push(pt);
+      const dLat = (ev.lat - center.lat) * 111.0;
+      const dLon = (ev.lon - center.lon) * 76.0;
+      if (Math.hypot(dLat, dLon) <= 14) cityPoints.push(pt);
+    });
+
+    if (!initialFitted && allPoints.length > 0) {
+      const target = cityPoints.length >= 2 ? cityPoints : allPoints;
+      map.fitBounds(L.latLngBounds(target).pad(0.12), { maxZoom: 14 });
+      initialFitted = true;
+    }
+  }
+
+  async function loadEvents() {
+    try {
+      const resp = await fetch("/api/events", { cache: "no-store" });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      lastData = await resp.json();
+      renderMarkers();
+    } catch (err) {
+      if (!lastData) statsEl.textContent = "Ошибка загрузки отметок";
+    }
+  }
+
+  document.querySelectorAll(".btn[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".btn[data-filter]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentFilter = btn.dataset.filter;
+      renderMarkers();
+    });
+  });
+
+  document.getElementById("refreshBtn").addEventListener("click", loadEvents);
+  window.addEventListener("resize", () => map.invalidateSize());
+  setTimeout(() => map.invalidateSize(), 150);
+  if (lastData) renderMarkers();
+  loadEvents();
+}
 </script>
 </body>
-</html>"""
+</html>""".replace("__INITIAL_DATA__", initial_json)
