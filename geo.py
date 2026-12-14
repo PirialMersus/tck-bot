@@ -10,11 +10,18 @@ log = logging.getLogger("geo")
 
 EARTH_R = 6371008.8
 GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+PELIAS_URL = "https://api.heigit.org/pelias/v1/search"
+ARCGIS_URL = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
 PHOTON_URL = "https://photon.komoot.io/api/"
 USER_AGENT = "OdesaRouteBot/1.0 (personal-telegram-bot)"
 
+COARSE_PELIAS_LAYERS = {"locality", "localadmin", "county", "macrocounty", "region", "macroregion", "country"}
+COARSE_ARCGIS_TYPES = {"Locality", "Admin1", "Admin2", "Admin3", "Country", ""}
+
 _nominatim_lock = asyncio.Lock()
 _last_nominatim_ts = 0.0
+_nominatim_blocked_until = 0.0
+_nominatim_last_block_code = 0
 
 
 def haversine_m(lat1, lon1, lat2, lon2) -> float:
@@ -79,7 +86,11 @@ def _in_city_bounds(lat: float, lon: float) -> bool:
 
 
 async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
-    global _last_nominatim_ts
+    global _last_nominatim_ts, _nominatim_blocked_until, _nominatim_last_block_code
+    now = time.monotonic()
+    if now < _nominatim_blocked_until:
+        return None, f"Nominatim: HTTP {_nominatim_last_block_code} (пауза)"
+
     dlat = config.CITY_RADIUS_KM / 111.0
     dlon = config.CITY_RADIUS_KM / (111.0 * math.cos(math.radians(config.CITY_LAT)))
     params = {
@@ -96,9 +107,12 @@ async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | No
             wait = 1.05 - (time.monotonic() - _last_nominatim_ts)
             if wait > 0:
                 await asyncio.sleep(wait)
-            r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=15)
+            r = await http.get(GEOCODE_URL, params=params, headers=headers, timeout=12)
             _last_nominatim_ts = time.monotonic()
         if r.status_code != 200:
+            if r.status_code in {403, 429, 629}:
+                _nominatim_blocked_until = time.monotonic() + 300.0
+                _nominatim_last_block_code = r.status_code
             return None, f"Nominatim: HTTP {r.status_code}"
         feats = r.json() or []
     except Exception as exc:
@@ -113,6 +127,73 @@ async def _nominatim_search(http, q: str) -> tuple[tuple[float, float, str] | No
     if not _in_city_bounds(lat, lon):
         return None, "Nominatim: далеко от города"
     return (lat, lon, f.get("display_name", q)), ""
+
+
+async def _pelias_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    if not config.ORS_API_KEY:
+        return None, "Pelias: нет ключа"
+    params = {
+        "text": q,
+        "focus.point.lat": config.CITY_LAT,
+        "focus.point.lon": config.CITY_LON,
+        "boundary.country": "UA",
+        "size": 5,
+    }
+    headers = {"Authorization": config.ORS_API_KEY}
+    try:
+        r = await http.get(PELIAS_URL, params=params, headers=headers, timeout=12)
+        if r.status_code != 200:
+            return None, f"Pelias: HTTP {r.status_code}"
+        feats = (r.json() or {}).get("features") or []
+    except Exception as exc:
+        return None, f"Pelias: {type(exc).__name__}"
+    if not feats:
+        return None, "Pelias: пусто"
+    for feat in feats:
+        props = feat.get("properties") or {}
+        if str(props.get("layer") or "").lower() in COARSE_PELIAS_LAYERS:
+            continue
+        coords = (feat.get("geometry") or {}).get("coordinates") or []
+        if len(coords) < 2:
+            continue
+        lon, lat = float(coords[0]), float(coords[1])
+        if not _in_city_bounds(lat, lon):
+            continue
+        return (lat, lon, props.get("label") or props.get("name") or q), ""
+    return None, "Pelias: не найдено точно"
+
+
+async def _arcgis_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
+    params = {
+        "SingleLine": q,
+        "location": f"{config.CITY_LON},{config.CITY_LAT}",
+        "outFields": "Addr_type",
+        "f": "json",
+        "maxLocations": 5,
+        "countryCode": "UKR",
+    }
+    try:
+        r = await http.get(ARCGIS_URL, params=params, timeout=12)
+        if r.status_code != 200:
+            return None, f"ArcGIS: HTTP {r.status_code}"
+        cands = (r.json() or {}).get("candidates") or []
+    except Exception as exc:
+        return None, f"ArcGIS: {type(exc).__name__}"
+    if not cands:
+        return None, "ArcGIS: пусто"
+    for cand in cands:
+        score = float(cand.get("score") or 0)
+        addr_type = str((cand.get("attributes") or {}).get("Addr_type") or "")
+        if score < 80 or addr_type in COARSE_ARCGIS_TYPES:
+            continue
+        loc = cand.get("location") or {}
+        if "x" not in loc or "y" not in loc:
+            continue
+        lat, lon = float(loc["y"]), float(loc["x"])
+        if not _in_city_bounds(lat, lon):
+            continue
+        return (lat, lon, cand.get("address") or q), ""
+    return None, "ArcGIS: не найдено точно"
 
 
 async def _photon_search(http, q: str) -> tuple[tuple[float, float, str] | None, str]:
@@ -157,17 +238,15 @@ async def geocode_detailed(http, text, cache) -> tuple[tuple[float, float, str] 
     if key in cache:
         return cache[key], ""
 
-    res, err_nom = await _nominatim_search(http, q)
-    if res is not None:
-        cache[key] = res
-        return res, ""
+    errors = []
+    for search_fn in (_nominatim_search, _pelias_search, _arcgis_search, _photon_search):
+        res, err = await search_fn(http, q)
+        if res is not None:
+            cache[key] = res
+            return res, ""
+        errors.append(err)
 
-    res_ph, err_ph = await _photon_search(http, q)
-    if res_ph is not None:
-        cache[key] = res_ph
-        return res_ph, ""
-
-    reason = f"{err_nom}; {err_ph}"
+    reason = "; ".join(errors)
     log.warning("geocode failed for %r: %s", q, reason)
     return None, reason
 

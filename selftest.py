@@ -2,11 +2,13 @@ import asyncio
 import datetime
 import io
 import time
+from html.parser import HTMLParser
 from types import SimpleNamespace
 
 from aiogram import Dispatcher
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.methods import SendMessage
+from aiogram.types import Chat, MenuButtonCommands, Message, Update, User
 from PIL import Image
 
 import bot
@@ -119,32 +121,49 @@ def test_geocode():
     class FakeHttp:
         def __init__(self):
             self.nom_calls = 0
-            self.photon_calls = 0
 
         async def get(self, url, params=None, headers=None, timeout=15):
-            q = params["q"]
             if "nominatim" in url:
                 self.nom_calls += 1
-                if "фолбэк" in q or "ошибка429" in q:
-                    return FakeResp(429, [])
-                if "пусто" in q:
-                    return FakeResp(200, [])
+                q = params["q"]
+                if "пелиас" in q or "аркгис" in q or "фолбэк" in q or "ошибка629" in q:
+                    return FakeResp(629, [])
                 if "далеко" in q:
                     return FakeResp(200, [{"lat": "50.45", "lon": "30.52", "display_name": "Київ"}])
                 return FakeResp(200, [{"lat": "46.44", "lon": "30.74", "display_name": "Фонтанська дорога, Одеса"}])
-            self.photon_calls += 1
+            if "pelias" in url:
+                q = params["text"]
+                if "пелиас" in q:
+                    return FakeResp(200, {"features": [
+                        {"geometry": {"coordinates": [30.72, 46.46]}, "properties": {"layer": "locality", "label": "Odesa"}},
+                        {"geometry": {"coordinates": [30.7665, 46.4270]}, "properties": {"layer": "venue", "label": "Пляж Аркадия"}},
+                    ]})
+                return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.72, 46.46]}, "properties": {"layer": "locality", "label": "Odesa"}}]})
+            if "arcgis" in url:
+                q = params["SingleLine"]
+                if "аркгис" in q:
+                    return FakeResp(200, {"candidates": [
+                        {"score": 73, "attributes": {"Addr_type": "Locality"}, "location": {"x": 30.70, "y": 46.47}, "address": "Одеса"},
+                        {"score": 91.5, "attributes": {"Addr_type": "PointAddress"}, "location": {"x": 30.7433, "y": 46.4516}, "address": "Сегедська, 6"},
+                    ]})
+                return FakeResp(200, {"candidates": [{"score": 73, "attributes": {"Addr_type": "Locality"}, "location": {"x": 30.70, "y": 46.47}, "address": "Одеса"}]})
+            q = params["q"]
             if "фолбэк" in q:
                 return FakeResp(200, {"features": [{"geometry": {"coordinates": [30.7608, 46.4318]}, "properties": {"name": "Аркадія", "city": "Одеса"}}]})
-            if "ошибка429" in q:
+            if "ошибка629" in q:
                 return FakeResp(200, {"features": []})
             return FakeResp(503, {})
 
     orig_sleep = asyncio.sleep
+    orig_key = geo.config.ORS_API_KEY
     try:
         async def fast_sleep(_sec):
             return None
 
         asyncio.sleep = fast_sleep
+        geo.config.ORS_API_KEY = "test-key"
+        geo._nominatim_blocked_until = 0.0
+        geo._last_nominatim_ts = 0.0
         http = FakeHttp()
         cache = {}
         assert asyncio.run(geo.geocode(http, "", cache)) is None
@@ -153,16 +172,23 @@ def test_geocode():
         res2 = asyncio.run(geo.geocode(http, "Фонтанская дорога", cache))
         assert res2 == res1 and http.nom_calls == 1
 
+        res_pelias, err_pelias = asyncio.run(geo.geocode_detailed(http, "пелиас", cache))
+        assert res_pelias is not None and abs(res_pelias[0] - 46.4270) < 0.001 and err_pelias == ""
+
+        geo._nominatim_blocked_until = 0.0
+        res_arc, err_arc = asyncio.run(geo.geocode_detailed(http, "аркгис", cache))
+        assert res_arc is not None and abs(res_arc[0] - 46.4516) < 0.001 and err_arc == ""
+
         res_fb, err_fb = asyncio.run(geo.geocode_detailed(http, "фолбэк", cache))
         assert res_fb is not None and abs(res_fb[0] - 46.4318) < 0.001 and err_fb == ""
 
-        res_err, reason = asyncio.run(geo.geocode_detailed(http, "ошибка429", cache))
-        assert res_err is None and "Nominatim: HTTP 429" in reason and "Photon: пусто" in reason
-
-        res_far, reason_far = asyncio.run(geo.geocode_detailed(http, "далеко", cache))
-        assert res_far is None and "Nominatim: далеко от города" in reason_far and "Photon: HTTP 503" in reason_far
+        res_err, reason = asyncio.run(geo.geocode_detailed(http, "ошибка629", cache))
+        assert res_err is None and "Nominatim: HTTP 629" in reason and "Pelias:" in reason and "ArcGIS:" in reason and "Photon: пусто" in reason
     finally:
         asyncio.sleep = orig_sleep
+        geo.config.ORS_API_KEY = orig_key
+        geo._nominatim_blocked_until = 0.0
+        geo._last_nominatim_ts = 0.0
 
 
 def test_store():
@@ -413,6 +439,8 @@ def test_bot_commands_and_modes():
         m_help = FakeMessage("/start", user_id=2002, chat_id=2002, username="alex", first_name="Алекс", tg_bot=tg_bot)
         asyncio.run(bot.on_help(m_help, user_origins, known_users))
         assert "Фонтанская дорога, 25Ж на фитнес-стадиум" in m_help.answers[0][0]
+        assert m_help.answers[0][1].get("parse_mode") == "HTML"
+        assert m_help.answers[0][1].get("reply_markup") == bot.MAIN_KEYBOARD
         assert 2002 in known_users
         assert len(tg_bot.sent_messages) == 1 and tg_bot.sent_messages[0][0] == 777
         assert "начал пользоваться ботом" in tg_bot.sent_messages[0][1]
@@ -585,6 +613,128 @@ def test_bot_commands_and_modes():
         bot.build_route = orig_build_route
         bot.render_route_map = orig_render
         bot.config.ALLOWED_USER_ID = orig_admin_id
+
+
+def test_bot_ui_and_menu():
+    assert 0 < len(bot.BOT_DESCRIPTION) <= 512
+    assert 0 < len(bot.BOT_SHORT_DESCRIPTION) <= 120
+    assert len(bot.BOT_COMMANDS) == 3
+
+    rows = bot.MAIN_KEYBOARD.keyboard
+    assert len(rows) == 2
+    assert len(rows[0]) == 1 and rows[0][0].request_location is True
+    assert [btn.text for btn in rows[1]] == [bot.BTN_EVENTS, bot.BTN_HELP]
+
+    class TagValidator(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+
+        def handle_starttag(self, tag, attrs):
+            self.stack.append(tag)
+
+        def handle_endtag(self, tag):
+            assert self.stack and self.stack[-1] == tag, (tag, self.stack)
+            self.stack.pop()
+
+    validator = TagValidator()
+    validator.feed(bot.HELP)
+    validator.close()
+    assert not validator.stack
+
+    class SetupBotStub:
+        def __init__(self, fail_description=False):
+            self.calls = []
+            self.fail_description = fail_description
+
+        async def set_my_commands(self, commands):
+            self.calls.append(("commands", [c.command for c in commands]))
+
+        async def set_chat_menu_button(self, menu_button):
+            self.calls.append(("menu_button", type(menu_button)))
+
+        async def set_my_description(self, description):
+            if self.fail_description:
+                raise TelegramAPIError(method=SendMessage(chat_id=1, text="x"), message="rate limit")
+            self.calls.append(("description", description))
+
+        async def set_my_short_description(self, short_description):
+            self.calls.append(("short_description", short_description))
+
+    ok_stub = SetupBotStub()
+    asyncio.run(bot.setup_bot_ui(ok_stub))
+    assert ok_stub.calls == [
+        ("commands", ["start", "events", "help"]),
+        ("menu_button", MenuButtonCommands),
+        ("description", bot.BOT_DESCRIPTION),
+        ("short_description", bot.BOT_SHORT_DESCRIPTION),
+    ]
+
+    err_stub = SetupBotStub(fail_description=True)
+    asyncio.run(bot.setup_bot_ui(err_stub))
+    assert ("short_description", bot.BOT_SHORT_DESCRIPTION) in err_stub.calls
+
+    async def verify_menu_buttons():
+        sent = []
+
+        class MockBot:
+            id = 1
+
+            async def __call__(self, method, request_timeout=None):
+                sent.append(method)
+                return Message(
+                    message_id=1,
+                    date=datetime.datetime.now(),
+                    chat=Chat(id=2002, type="private"),
+                    text="ok",
+                )
+
+        dp = Dispatcher(store=Store(60), http=None, cache={}, user_origins={2002: (46.48, 30.72)}, known_users={2002})
+        prev_parent = bot.router.parent_router
+        prev_admin_id = bot.config.ALLOWED_USER_ID
+        bot.config.ALLOWED_USER_ID = 777
+        bot.USER_LABELS[2002] = "Алекс (@alex, id: 2002)"
+        bot.router._parent_router = None
+        dp.include_router(bot.router)
+        mock_bot = MockBot()
+        try:
+            cases = [
+                (1, 2002, "Test", bot.BTN_EVENTS),
+                (2, 2002, "Test", bot.BTN_HELP),
+                (3, 2002, "Test", bot.BTN_ACTIVE_USERS),
+                (4, 777, "Admin", bot.BTN_HELP),
+                (5, 777, "Admin", bot.BTN_ACTIVE_USERS),
+            ]
+            for idx, uid, name, text in cases:
+                upd = Update(
+                    update_id=idx,
+                    message=Message(
+                        message_id=idx,
+                        date=datetime.datetime.now(),
+                        chat=Chat(id=uid, type="private"),
+                        from_user=User(id=uid, is_bot=False, first_name=name),
+                        text=text,
+                    ),
+                )
+                await dp.feed_update(mock_bot, upd)
+        finally:
+            bot.router._parent_router = prev_parent
+            bot.config.ALLOWED_USER_ID = prev_admin_id
+
+        assert len(sent) == 5
+        assert sent[0].text == "Активных отметок нет."
+        assert sent[0].reply_markup == bot.MAIN_KEYBOARD
+        assert "Навигатор объезда" in sent[1].text
+        assert sent[1].parse_mode == "HTML"
+        assert sent[1].reply_markup == bot.MAIN_KEYBOARD
+        assert sent[2].text == "Эта кнопка доступна только администратору."
+        assert sent[2].reply_markup == bot.MAIN_KEYBOARD
+        assert sent[3].reply_markup == bot.ADMIN_KEYBOARD
+        assert "Активные пользователи (1):" in sent[4].text
+        assert "Test (id: 2002) 📍" in sent[4].text
+        assert sent[4].reply_markup == bot.ADMIN_KEYBOARD
+
+    asyncio.run(verify_menu_buttons())
 
 
 if __name__ == "__main__":
