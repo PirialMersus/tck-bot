@@ -3,7 +3,7 @@ services:
     name: route-bot
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements-dev.txt && python -m coverage run -m pytest -q && python -m coverage report
     startCommand: python main.py
     healthCheckPath: /health
     envVars:
@@ -29,7 +29,9 @@ services:
         sync: false
       - key: RESTRICT_TO_ALLOWED_USER
         value: "0"
+      - key: TTL_MINUTES
+        value: "30"
       - key: CHECKPOINT_TTL_MINUTES
-        value: "90"
+        value: "60"
       - key: DB_PATH
         value: "data/bot_state.db"

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 import time
@@ -28,6 +29,10 @@ class SQLiteStorage:
     def _create_tables_sync(self, conn: sqlite3.Connection):
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS message_state (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                refs TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
@@ -96,14 +101,15 @@ class SQLiteStorage:
                 self._conn = None
                 await asyncio.to_thread(conn.close)
 
-    def _save_events_sync(self, events: list[Event]):
+    def _save_events_sync(self, events: list[Event], commit=True):
         conn = self._ensure_conn_sync()
         conn.execute("DELETE FROM events")
         conn.executemany(
             "INSERT INTO events (ts, lat, lon, place, kind, confirmations) VALUES (?, ?, ?, ?, ?, ?)",
             [(e.ts, e.lat, e.lon, e.place, e.kind, e.confirmations) for e in events],
         )
-        conn.commit()
+        if commit:
+            conn.commit()
 
     async def save_events(self, events: list[Event]):
         async with self._lock:
@@ -290,7 +296,7 @@ class SQLiteStorage:
         async with self._lock:
             await asyncio.to_thread(self._upsert_user_sync, user_id, label, time.time())
 
-    def _update_user_origin_sync(self, user_id: int, lat: float, lon: float, now: float):
+    def _update_user_origin_sync(self, user_id: int, lat: float | None, lon: float | None, now: float):
         conn = self._ensure_conn_sync()
         conn.execute(
             """
@@ -303,7 +309,7 @@ class SQLiteStorage:
         )
         conn.commit()
 
-    async def set_user_origin(self, user_id: int, lat: float, lon: float):
+    async def set_user_origin(self, user_id: int, lat: float | None, lon: float | None):
         async with self._lock:
             await asyncio.to_thread(self._update_user_origin_sync, user_id, lat, lon, time.time())
 
@@ -435,7 +441,7 @@ class SQLiteStorage:
         async with self._lock:
             return await asyncio.to_thread(self._get_cursor_sync, int(chat_id))
 
-    def _set_cursors_sync(self, cursors: dict[int, int], now: float):
+    def _set_cursors_sync(self, cursors: dict[int, int], now: float, commit=True):
         conn = self._ensure_conn_sync()
         conn.executemany(
             """
@@ -446,7 +452,8 @@ class SQLiteStorage:
             """,
             [(int(cid), int(mid), now) for cid, mid in cursors.items()],
         )
-        conn.commit()
+        if commit:
+            conn.commit()
 
     async def set_cursors(self, cursors: dict[int, int]):
         # Курсор последнего обработанного сообщения по каждому чату: с ним
@@ -468,3 +475,37 @@ class SQLiteStorage:
     async def get_support_target(self, admin_msg_id: int) -> int | None:
         async with self._lock:
             return await asyncio.to_thread(self._get_support_target_sync, admin_msg_id)
+
+    def _checkpoint_sync(self, events, cursors, refs, restore):
+        conn = self._ensure_conn_sync()
+        with conn:
+            if restore is not None:
+                # A local checkpoint is authoritative even when all events were cleared.
+                for table in ("message_state", "events", "chat_cursors", "users", "notified_users"):
+                    if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                        return False
+                conn.executemany(
+                    """INSERT INTO users (user_id,label,origin_lat,origin_lon,home_lat,home_lon,
+                       home_label,work_lat,work_lon,work_label,radius_m,alerts_enabled,updated_at)
+                       VALUES (:user_id,:label,:origin_lat,:origin_lon,:home_lat,:home_lon,
+                       :home_label,:work_lat,:work_lon,:work_label,:radius_m,:alerts_enabled,:updated_at)""",
+                    restore.get("users", []),
+                )
+                conn.executemany("INSERT OR IGNORE INTO notified_users VALUES (?, ?)",
+                                 [(int(uid), time.time()) for uid in restore.get("notified_user_ids", [])])
+            self._save_events_sync(events, commit=False)
+            self._set_cursors_sync(cursors, time.time(), commit=False)
+            conn.execute("INSERT OR REPLACE INTO message_state VALUES (1, ?)", (json.dumps(refs),))
+        return True
+
+    async def checkpoint(self, events, cursors, refs, restore=None):
+        async with self._lock:
+            return await asyncio.to_thread(self._checkpoint_sync, events, cursors, refs, restore)
+
+    def _load_refs_sync(self):
+        row = self._ensure_conn_sync().execute("SELECT refs FROM message_state WHERE id=1").fetchone()
+        return json.loads(row[0]) if row else []
+
+    async def load_refs(self):
+        async with self._lock:
+            return await asyncio.to_thread(self._load_refs_sync)

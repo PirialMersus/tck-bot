@@ -74,10 +74,18 @@ def verify_telegram_init_data(
         return None
 
 
-def append_map_token(base_url: str, user_id: int | None, bot_token: str) -> str:
+def append_map_token(
+    base_url: str,
+    user_id: int | None,
+    bot_token: str,
+    params: dict | None = None,
+) -> str:
     clean = base_url.rstrip("/")
     if not user_id or not bot_token:
         return f"{clean}/map"
     token = sign_map_token(user_id, bot_token)
-    query = urlencode({"token": token})
+    query_values = {"token": token}
+    if params:
+        query_values.update({str(k): str(v) for k, v in params.items() if v is not None})
+    query = urlencode(query_values)
     return f"{clean}/map?{query}"

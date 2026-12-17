@@ -1,3 +1,4 @@
+import asyncio
 import time
 from dataclasses import dataclass
 
@@ -24,6 +25,7 @@ def _same_threat_group(kind_a: str, kind_b: str) -> bool:
 
 class Store:
     def __init__(self, ttl_minutes: int, checkpoint_ttl_minutes: int | None = None, groups_count: int = 0):
+        self.write_lock = asyncio.Lock()
         self.ttl = ttl_minutes * 60
         self.checkpoint_ttl = (checkpoint_ttl_minutes * 60) if checkpoint_ttl_minutes is not None else self.ttl
         self.groups_count = groups_count
@@ -37,7 +39,7 @@ class Store:
             self.last_message_ts = ts_val
 
     def _item_ttl(self, ev: Event) -> float:
-        return max(self.ttl, self.checkpoint_ttl) if ev.kind == "checkpoint" else self.ttl
+        return self.checkpoint_ttl if ev.kind == "checkpoint" else self.ttl
 
     def purge(self, now=None):
         now = now or time.time()

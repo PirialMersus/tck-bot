@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import copy
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -14,14 +17,27 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
+from cryptography.fernet import Fernet, InvalidToken
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 import bot as bot_module
 import config
 import extract as extract_module
-from extract import classify_reply_action, extract, extract_batch, normalize_place, should_analyze_message
-from geo import GeocodeMemoryCache, geocode, geocode_detailed, min_dist_to_polyline_m, reverse_geocode
+from extract import (
+    classify_reply_action,
+    extract,
+    extract_batch,
+    normalize_place,
+    should_analyze_message,
+)
+from geo import (
+    GeocodeMemoryCache,
+    geocode,
+    geocode_detailed,
+    min_dist_to_polyline_m,
+    reverse_geocode,
+)
 from map_render import build_interactive_map_html, fetch_tile_bytes
 from routing import RouteError, build_route
 from storage import SQLiteStorage
@@ -125,7 +141,8 @@ def _authorize_web_request(request: web.Request) -> int:
 async def _resolve_web_point(raw_point, http, cache, storage) -> tuple[float, float] | None:
     if isinstance(raw_point, dict):
         try:
-            return float(raw_point["lat"]), float(raw_point["lon"])
+            lat, lon = float(raw_point["lat"]), float(raw_point["lon"])
+            return (lat, lon) if -90 <= lat <= 90 and -180 <= lon <= 180 else None
         except (KeyError, TypeError, ValueError):
             return None
     if isinstance(raw_point, str) and raw_point.strip():
@@ -182,11 +199,18 @@ def create_web_app(
     async def ok(_request):
         if runtime_stats and runtime_stats.get("require_telethon") and not runtime_stats.get("telethon_connected"):
             return web.Response(status=503, text="telethon disconnected")
+        if runtime_stats and runtime_stats.get("warmup_done") is False:
+            return web.Response(status=503, text="warming up")
         return web.Response(text="ok")
 
     async def interactive_map(request: web.Request):
-        _authorize_request_or_401(request)
-        html = build_interactive_map_html(_events_payload(store, runtime_stats))
+        uid = _authorize_request_or_401(request)
+        payload = _events_payload(store, runtime_stats)
+        if request.query.get("route") == "1" and last_route_requests is not None:
+            route_view = (last_route_requests.get(uid) or {}).get("route_view")
+            if route_view:
+                payload["route"] = route_view
+        html = build_interactive_map_html(payload)
         return web.Response(
             text=html,
             content_type="text/html",
@@ -203,6 +227,8 @@ def create_web_app(
         except Exception:
             return web.json_response({"error": "Некорректный JSON"}, status=400)
 
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Ожидается объект JSON"}, status=400)
         if "dest_lat" in body and "dest_lon" in body:
             if bot is None or store is None:
                 return web.json_response({"ok": False, "error": "Сервис отправки в чат недоступен"}, status=503)
@@ -235,6 +261,8 @@ def create_web_app(
                     o_lat, o_lon = float(origin_lat), float(origin_lon)
                 except (TypeError, ValueError):
                     return web.json_response({"ok": False, "error": "Некорректная точка старта"}, status=400)
+                if not (-90 <= o_lat <= 90 and -180 <= o_lon <= 180):
+                    return web.json_response({"error": "Координаты вне диапазона"}, status=400)
                 origin = (o_lat, o_lon)
                 o_label = await reverse_geocode(http, o_lat, o_lon) if http is not None else ""
                 origin_label = o_label or f"{o_lat:.4f}, {o_lon:.4f}"
@@ -496,22 +524,26 @@ async def notify_route_watchers(
                 continue
             dist = min_dist_to_polyline_m(ev.lat, ev.lon, coords)
             if dist <= radius_m:
-                alerted.add(ev_key)
                 kind_name = bot_module.KIND_RU.get(ev.kind, ev.kind)
                 dest_label = watch.get("dest_label", "пункт назначения")
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="🔄 Перестроить маршрут", callback_data="route:rebuild")]]
                 )
-                try:
-                    await bot.send_message(
-                        uid,
-                        f"⚠️ <b>Новая отметка на вашем маршруте</b> ({dest_label}):\n"
-                        f"• {ev.place} ({kind_name}, ~{round(dist)} м от пути)",
-                        parse_mode="HTML",
-                        reply_markup=kb,
-                    )
-                except Exception as exc:
-                    log.warning("route alert failed for %s: %s", uid, type(exc).__name__)
+                for attempt in range(2):
+                    try:
+                        await bot.send_message(
+                            uid,
+                            f"⚠️ <b>Новая отметка на вашем маршруте</b> ({html.escape(dest_label)}):\n"
+                            f"• {html.escape(ev.place)} ({kind_name}, ~{round(dist)} м от пути)",
+                            parse_mode="HTML",
+                            reply_markup=kb,
+                        )
+                        alerted.add(ev_key)
+                        break
+                    except Exception as exc:
+                        log.warning("route alert failed for %s: %s", uid, type(exc).__name__)
+                        if not attempt:
+                            await asyncio.sleep(0.5)
 
 
 async def process_group_message(
@@ -528,9 +560,20 @@ async def process_group_message(
     msg_events: OrderedDict | None = None,
     pre_extracted: list[dict] | None = None,
     is_edit: bool = False,
+    persist: bool = True,
 ) -> list[Event]:
     clean_text = (text or "").strip()
-    if len(clean_text) < 4:
+    edited = False
+    if is_edit and msg_events is not None:
+        previous = msg_events.pop((chat_id, msg_id), [])
+        for point in previous:
+            if any(point in points for points in msg_events.values()):
+                continue
+            lat, lon, kind = point
+            edited |= bool(store.remove_near(lat, lon, 1, cleared_ts=msg_ts, target_kinds={kind}))
+    if len(clean_text) < 4 and reply_to_msg_id is None:
+        if edited and storage is not None and persist:
+            await storage.save_events(store.active())
         return []
     if hasattr(store, "record_group_message"):
         store.record_group_message(msg_ts)
@@ -544,7 +587,7 @@ async def process_group_message(
                 for lat, lon, kind in ref_points:
                     kinds = {"checkpoint"} if kind == "checkpoint" else {"van", "patrol"}
                     removed_total += store.remove_near(lat, lon, 300, cleared_ts=msg_ts, target_kinds=kinds)
-                if removed_total > 0 and storage is not None:
+                if (removed_total or edited) and storage is not None and persist:
                     await storage.save_events(store.active())
                 log.info("снято по реплаю: %d", removed_total)
                 return []
@@ -553,7 +596,7 @@ async def process_group_message(
                 for lat, lon, kind in ref_points:
                     store.add(Event(msg_ts, lat, lon, "", kind))
                     changed = True
-                if changed and storage is not None:
+                if changed and storage is not None and persist:
                     await storage.save_events(store.active())
                 log.info("подтверждено по реплаю")
                 return []
@@ -562,24 +605,19 @@ async def process_group_message(
         items = pre_extracted
     else:
         if extract is _ORIG_EXTRACT and not should_analyze_message(clean_text):
-            return []
-        async with sem:
-            items = await _call_extract(clean_text, http)
-
-    if is_edit and chat_id is not None and msg_id is not None and msg_events is not None:
-        prev_pts = msg_events.pop((chat_id, msg_id), None)
-        if prev_pts:
-            for lat, lon, _ in prev_pts:
-                store.remove_near(lat, lon, 160, cleared_ts=msg_ts)
+            items = []
+        else:
+            async with sem:
+                items = await _call_extract(clean_text, http)
 
     if not items:
-        if is_edit and storage is not None:
+        if edited and storage is not None and persist:
             await storage.save_events(store.active())
         return []
 
     stored_points: list[tuple[float, float, str]] = []
     added_events: list[Event] = []
-    mutated = False
+    mutated = edited
 
     for it in items:
         pos = await _call_geocode(http, it["place_normalized"], cache, storage) or await _call_geocode(
@@ -593,8 +631,6 @@ async def process_group_message(
         if it["status"] == "cleared":
             target_kinds = {"checkpoint"} if it["kind"] == "checkpoint" else {"van", "patrol"}
             removed = store.remove_near(lat, lon, 300, cleared_ts=event_ts, target_kinds=target_kinds)
-            if removed == 0:
-                removed = store.remove_near(lat, lon, 200, cleared_ts=event_ts)
             if removed > 0:
                 mutated = True
             log.info("снято отметок: %d", removed)
@@ -609,7 +645,7 @@ async def process_group_message(
         log.info("отметка %s", "добавлена" if added else "обновлена/пропущена")
 
     _remember_msg_events(msg_events, chat_id, msg_id, stored_points)
-    if mutated and storage is not None:
+    if mutated and storage is not None and persist:
         await storage.save_events(store.active())
     return added_events
 
@@ -623,13 +659,17 @@ class TelegramSnapshotStore:
     MARKER = "TCKBOTSNAP"
     PREFIX = "TCKBOTSNAP:v1:"
 
-    def __init__(self, tg, chunk_size: int = 3000, min_save_interval: float = 300.0):
+    def __init__(self, tg, chunk_size: int = 3000, min_save_interval: float = 300.0, secret: str = ""):
+        self.cipher = None
+        if secret:
+            digest = hashlib.sha256(("snapshot:" + secret).encode()).digest()
+            self.cipher = Fernet(base64.urlsafe_b64encode(digest))
         self.tg = tg
         self.chunk_size = chunk_size
         self.min_save_interval = min_save_interval
         self._msg_ids: list[int] = []
         self._last_hash = ""
-        self._last_save_ts = 0.0
+        self._last_save_ts = float("-inf")
 
     @classmethod
     def _make_parts(cls, payload_json: str, snap_id: int, chunk_size: int) -> list[str]:
@@ -652,13 +692,14 @@ class TelegramSnapshotStore:
     async def _iter_own_parts(self) -> list[tuple[int, int, int, int, str]]:
         parts: list[tuple[int, int, int, int, str]] = []
         try:
-            async for msg in self.tg.iter_messages("me", limit=60):
+            async for msg in self.tg.iter_messages("me", limit=500):
                 text = getattr(msg, "raw_text", None) or getattr(msg, "text", None) or ""
                 parsed = self._parse_part(text)
                 if parsed is not None:
                     parts.append((getattr(msg, "id", 0),) + parsed)
         except Exception as exc:
             log.warning("snapshot iter failed: %s", type(exc).__name__)
+            raise
         return parts
 
     async def load(self) -> dict | None:
@@ -673,8 +714,17 @@ class TelegramSnapshotStore:
             total = entry["total"]
             if len(entry["chunks"]) == total and all(i in entry["chunks"] for i in range(1, total + 1)):
                 raw = "".join(entry["chunks"][i] for i in range(1, total + 1))
+                encrypted = raw.startswith("enc.")
+                if encrypted:
+                    if not self.cipher:
+                        raise InvalidToken
+                    raw = self.cipher.decrypt(raw[4:].encode()).decode()
                 try:
                     payload = json.loads(raw)
+                    if not isinstance(payload, dict):
+                        continue
+                    if not encrypted and self.cipher:
+                        payload.pop("users", None)
                 except Exception:
                     continue
                 self._msg_ids = [entry["ids"][i] for i in range(1, total + 1)]
@@ -683,7 +733,7 @@ class TelegramSnapshotStore:
         return None
 
     async def save(self, payload: dict, force: bool = False) -> bool:
-        core = {"events": payload.get("events") or [], "cursors": payload.get("cursors") or {}}
+        core = {k: v for k, v in payload.items() if k != "saved_at"}
         core_hash = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         if core_hash == self._last_hash and not force:
             return False
@@ -691,15 +741,24 @@ class TelegramSnapshotStore:
         if not force and now_mono - self._last_save_ts < self.min_save_interval:
             return False
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        snap_id = int(payload.get("saved_at") or time.time())
+        if self.cipher:
+            payload_json = "enc." + self.cipher.encrypt(payload_json.encode()).decode()
+        elif payload.get("users"):
+            raise ValueError("User snapshots require encryption")
+        snap_id = time.time_ns() if self.cipher else int(payload.get("saved_at") or time.time())
         texts = self._make_parts(payload_json, snap_id, self.chunk_size)
+        if len(texts) > 500:
+            raise ValueError("Snapshot exceeds recovery window")
         new_ids: list[int] = []
         try:
             for text in texts:
-                sent = await self.tg.send_message("me", text)
+                # Telethon markdown parsing can alter encrypted chunks containing underscores.
+                options = {"parse_mode": None} if self.cipher else {}
+                sent = await self.tg.send_message("me", text, **options)
                 mid = getattr(sent, "id", None)
-                if mid:
-                    new_ids.append(int(mid))
+                if not mid:
+                    raise ValueError("Missing message ID")
+                new_ids.append(int(mid))
         except Exception as exc:
             log.warning("snapshot save failed: %s", type(exc).__name__)
             return False
@@ -738,6 +797,9 @@ class PendingGroupMessages:
         now_mono = time.monotonic() if now_mono is None else now_mono
         return now_mono - self._items[0]["_queued_at"] >= self.max_wait_seconds
 
+    def retry(self, items):
+        self._items[:0] = items
+
     def take(self) -> list[dict]:
         items, self._items = self._items, []
         return items
@@ -751,14 +813,17 @@ async def process_pending_batch(
     sem: asyncio.Semaphore,
     storage: SQLiteStorage | None = None,
     msg_events: OrderedDict | None = None,
+    use_batch: bool = True,
 ) -> list[Event]:
     """Разобрать накопленные лайв-сообщения одним батчем Gemini и применить
     строго в хронологическом порядке (реплеи — локально, как раньше)."""
+    if not items:
+        return []
     extracted_map: dict[int, list[dict]] = {}
     candidates = [
         (idx, it["text"])
         for idx, it in enumerate(items)
-        if it.get("reply_to_msg_id") is None and should_analyze_message(it["text"])
+        if use_batch and it.get("reply_to_msg_id") is None and should_analyze_message(it["text"])
     ]
     batch_size = max(1, config.GROUP_FLUSH_BATCH_SIZE)
     for start in range(0, len(candidates), batch_size):
@@ -766,39 +831,40 @@ async def process_pending_batch(
         res_dict = await extract_batch(chunk, http=http)
         if res_dict:
             for idx_item, _ in chunk:
-                extracted_map[idx_item] = res_dict.get(idx_item, [])
+                if idx_item in res_dict:
+                    extracted_map[idx_item] = res_dict[idx_item]
 
-    added_events: list[Event] = []
-    for idx, it in enumerate(items):
-        added = await process_group_message(
-            it["text"],
-            it["ts"],
-            store,
-            http,
-            cache,
-            sem,
-            storage=storage,
-            chat_id=it.get("chat_id"),
-            msg_id=it.get("msg_id"),
-            reply_to_msg_id=it.get("reply_to_msg_id"),
-            msg_events=msg_events,
-            pre_extracted=extracted_map.get(idx),
-            is_edit=bool(it.get("is_edit")),
-        )
-        added_events.extend(added)
-
-    if storage is not None:
-        cursors: dict[int, int] = {}
-        for it in items:
+    async with store.write_lock:
+        # Publish only after the entire batch and its cursors commit together.
+        staged = copy.copy(store)
+        staged.items = copy.deepcopy(store.items)
+        refs = msg_events.copy() if msg_events is not None else OrderedDict()
+        cursors = {}
+        added = []
+        for idx, it in enumerate(items):
             cid, mid = it.get("chat_id"), it.get("msg_id")
-            if cid is not None and mid:
+            added.extend(await process_group_message(
+                it["text"], it["ts"], staged, http, cache, sem, storage=storage,
+                chat_id=cid, msg_id=mid, reply_to_msg_id=it.get("reply_to_msg_id"),
+                msg_events=refs, pre_extracted=extracted_map.get(idx),
+                is_edit=bool(it.get("is_edit")), persist=False,
+            ))
+            if cid is not None and mid and not it.get("is_edit"):
                 cursors[cid] = max(cursors.get(cid, 0), int(mid))
-        if cursors:
-            try:
-                await storage.set_cursors(cursors)
-            except Exception as exc:
-                log.warning("set_cursors failed: %s", type(exc).__name__)
-    return added_events
+        active = staged.active()
+        if storage is not None:
+            await storage.checkpoint(active, cursors, serialize_refs(refs))
+        store.items = staged.items
+        store.last_event_ts = staged.last_event_ts
+        store.last_message_ts = staged.last_message_ts
+        if msg_events is not None:
+            msg_events.clear()
+            msg_events.update(refs)
+        return [e for e in added if e in active]
+
+
+def serialize_refs(refs):
+    return [[cid, mid, points] for (cid, mid), points in refs.items()]
 
 
 async def warmup_history(
@@ -826,6 +892,8 @@ async def warmup_history(
                     known_cursors[chat_id] = int(await get_cursor(chat_id))
                 except Exception as exc:
                     log.warning("get_cursor failed for %s: %s", chat_id, type(exc).__name__)
+                    if runtime_stats is not None:
+                        raise
                     known_cursors[chat_id] = 0
     collected: list[tuple[float, int, int, int | None, str]] = []
     for chat_id in groups:
@@ -837,7 +905,7 @@ async def warmup_history(
                 if ts < cutoff:
                     break
                 text = (getattr(msg, "raw_text", None) or getattr(msg, "text", None) or "").strip()
-                if len(text) < 4:
+                if not text:
                     continue
                 msg_id = getattr(msg, "id", None) or 0
                 if msg_id and msg_id <= known_cursors.get(chat_id, 0):
@@ -847,59 +915,30 @@ async def warmup_history(
                 collected.append((ts, chat_id, msg_id, reply_to_id, text))
         except Exception as exc:
             log.warning("warmup_history error for %s: %s", chat_id, type(exc).__name__)
+            if runtime_stats is not None:
+                raise
 
     collected.sort(key=lambda item: (item[0], item[2]))
 
-    extracted_map: dict[int, list[dict]] = {}
-    if extract is _ORIG_EXTRACT and config.GEMINI_API_KEY:
-        batch_candidates = [
-            (idx, item[4])
-            for idx, item in enumerate(collected)
-            if should_analyze_message(item[4]) and item[3] is None
-        ]
-        batch_size = 15
-        batches = [batch_candidates[i : i + batch_size] for i in range(0, len(batch_candidates), batch_size)]
-
-        for ch in batches:
-            res_dict = await extract_batch(ch, http=http)
-            if res_dict:
-                for idx_item, _ in ch:
-                    extracted_map[idx_item] = res_dict.get(idx_item, [])
-            await asyncio.sleep(2.0)
-
-    for idx, (ts, chat_id, msg_id, reply_to_id, text) in enumerate(collected):
-        pre = extracted_map.get(idx)
-        await process_group_message(
-            text,
-            ts,
-            store,
-            http,
-            cache,
-            sem,
-            storage=storage,
-            chat_id=chat_id,
-            msg_id=msg_id,
-            reply_to_msg_id=reply_to_id,
-            msg_events=msg_events,
-            pre_extracted=pre,
-        )
-
-    if storage is not None and collected:
-        set_cursors = getattr(storage, "set_cursors", None)
-        if set_cursors is not None:
-            new_cursors: dict[int, int] = {}
-            for _, cid, mid, _, _ in collected:
-                if mid:
-                    new_cursors[cid] = max(new_cursors.get(cid, 0), int(mid))
-            if new_cursors:
-                try:
-                    await set_cursors(new_cursors)
-                except Exception as exc:
-                    log.warning("set_cursors after warmup failed: %s", type(exc).__name__)
+    items = [dict(ts=ts, chat_id=cid, msg_id=mid, reply_to_msg_id=reply, text=text)
+             for ts, cid, mid, reply, text in collected]
+    size = max(1, config.GROUP_FLUSH_BATCH_SIZE)
+    for start in range(0, len(items), size):
+        await process_pending_batch(items[start:start+size], store, http, cache, sem,
+                                    storage=storage, msg_events=msg_events,
+                                    use_batch=extract is _ORIG_EXTRACT and bool(config.GEMINI_API_KEY))
+        if config.GEMINI_API_KEY and start + size < len(items):
+            await asyncio.sleep(2)
 
     if runtime_stats is not None:
         runtime_stats["warmup_done"] = True
     log.info("прогрев истории завершён: сообщений=%d, активных отметок=%d", len(collected), len(store.active()))
+
+
+async def restore_snapshot(storage, snap):
+    events = [Event(**entry) for entry in snap.get("events", [])]
+    cursors = {int(cid): int(mid) for cid, mid in snap.get("cursors", {}).items()}
+    return await storage.checkpoint(events, cursors, snap.get("refs", []), restore=snap)
 
 
 async def main():
@@ -915,11 +954,6 @@ async def main():
 
     store = Store(config.TTL_MINUTES, checkpoint_ttl_minutes=config.CHECKPOINT_TTL_MINUTES, groups_count=len(config.GROUPS))
     ttl_horizon = max(config.TTL_MINUTES, config.CHECKPOINT_TTL_MINUTES) * 60
-    persisted_events = await storage.load_events(time.time() - ttl_horizon)
-    if persisted_events:
-        loaded_count = store.load_events(persisted_events)
-        log.info("восстановлено отметок из БД: %d", loaded_count)
-
     cache = GeocodeMemoryCache(
         max_size=config.GEOCODE_CACHE_MAX_SIZE,
         ttl_seconds=config.GEOCODE_CACHE_TTL_HOURS * 3600,
@@ -941,35 +975,6 @@ async def main():
         "started_at": time.time(),
     }
 
-    for row in await storage.load_users():
-        uid = int(row["user_id"])
-        known_users.add(uid)
-        # Уже существующие юзеры админу не «новы»: помечаем уведомлёнными
-        # (в памяти и в реестре), чтобы после purge они не пришли снова.
-        bot_module._NOTIFIED_NEW_USERS.add(uid)
-        await storage.mark_user_notified(uid)
-        bot_module.USER_LABELS[uid] = str(row["label"])
-        if row["origin_lat"] is not None and row["origin_lon"] is not None:
-            user_origins[uid] = (float(row["origin_lat"]), float(row["origin_lon"]))
-        if row["home_lat"] is not None and row["home_lon"] is not None:
-            user_places.setdefault(uid, {})["home"] = (
-                float(row["home_lat"]),
-                float(row["home_lon"]),
-                str(row["home_label"] or "Дом"),
-            )
-        if row["work_lat"] is not None and row["work_lon"] is not None:
-            user_places.setdefault(uid, {})["work"] = (
-                float(row["work_lat"]),
-                float(row["work_lon"]),
-                str(row["work_label"] or "Работа"),
-            )
-        if row["radius_m"] is not None:
-            user_radii[uid] = int(row["radius_m"])
-        user_alerts[uid] = bool(row["alerts_enabled"])
-
-    for _notified_uid in await storage.load_notified_users():
-        bot_module._NOTIFIED_NEW_USERS.add(int(_notified_uid))
-
     tg = TelegramClient(StringSession(config.TG_SESSION), config.TG_API_ID, config.TG_API_HASH)
     bot = Bot(config.BOT_TOKEN)
     pending_messages = PendingGroupMessages(
@@ -977,18 +982,29 @@ async def main():
         batch_size=config.GROUP_FLUSH_BATCH_SIZE,
     )
     _pending_flush_lock = asyncio.Lock()
-    _last_force_flush_ts = [0.0]
+    _last_force_flush_ts = [float("-inf")]
 
     async def flush_pending_now() -> list[Event]:
         async with _pending_flush_lock:
+            if not runtime_stats["warmup_done"]:
+                return []
             items = pending_messages.take()
             if not items:
                 return []
             try:
+                # History may include messages received while warming up.
+                cursors = {cid: await storage.get_cursor(cid) for cid in {i["chat_id"] for i in items}}
+                fresh = [i for i in items if i["is_edit"] or i["msg_id"] > cursors[i["chat_id"]]]
+                fresh.sort(key=lambda i: (i.get("received_ts", i["ts"]), i["msg_id"]))
                 added = await process_pending_batch(
-                    items, store, http, cache, sem, storage=storage, msg_events=msg_events
+                    fresh, store, http, cache, sem, storage=storage, msg_events=msg_events
                 )
+            except asyncio.CancelledError:
+                pending_messages.retry(items)
+                raise
             except Exception as exc:
+                pending_messages.retry(items)
+                runtime_stats["retry_at"] = time.monotonic() + 15
                 log.warning("flush_pending error: %s", type(exc).__name__)
                 await bot_module.report_user_error_to_admin(
                     bot,
@@ -1005,8 +1021,11 @@ async def main():
         # Явный запрос пользователя (/events, маршрут): доразбираем буфер
         # сейчас, но не чаще раза в 20 секунд, чтобы ожидание маршрута не
         # превращалось в лавину батчей при частых запросах.
-        if not len(pending_messages):
+        if not pending_messages and not _pending_flush_lock.locked():
             return []
+        if _pending_flush_lock.locked():
+            async with _pending_flush_lock:
+                return []
         now_mono = time.monotonic()
         if now_mono - _last_force_flush_ts[0] < 20.0:
             return []
@@ -1017,23 +1036,17 @@ async def main():
     # построение маршрута, /status), чтобы показывать свежие данные.
     store.flush_pending = flush_pending_on_demand
 
-    snapshot_store = TelegramSnapshotStore(tg)
+    snapshot_store = TelegramSnapshotStore(tg, secret=os.getenv("SNAPSHOT_SECRET") or config.BOT_TOKEN)
+    snapshot_lock = asyncio.Lock()
 
     async def collect_snapshot_payload() -> dict:
-        cursors: dict = {}
-        for gid in config.GROUPS:
-            try:
-                cursors[gid] = await storage.get_cursor(gid)
-            except Exception:
-                pass
-        notified_ids = set(bot_module._NOTIFIED_NEW_USERS)
-        try:
-            notified_ids.update(await storage.load_notified_users())
-        except Exception:
-            pass
+        cursors = {gid: await storage.get_cursor(gid) for gid in config.GROUPS}
+        notified_ids = bot_module._NOTIFIED_NEW_USERS.union(await storage.load_notified_users())
         return {
-            "v": 1,
+            "v": 2,
             "saved_at": int(time.time()),
+            "users": await storage.load_users(),
+            "refs": serialize_refs(msg_events),
             "events": [
                 {
                     "ts": e.ts,
@@ -1051,7 +1064,10 @@ async def main():
 
     async def maybe_save_snapshot(force: bool = False) -> bool:
         try:
-            return await snapshot_store.save(await collect_snapshot_payload(), force=force)
+            async with snapshot_lock:
+                async with store.write_lock:
+                    payload = await collect_snapshot_payload()
+                return await snapshot_store.save(payload, force=force)
         except Exception as exc:
             log.warning("snapshot collect/save failed: %s", type(exc).__name__)
             return False
@@ -1059,14 +1075,19 @@ async def main():
     async def pending_flush_loop():
         while True:
             await asyncio.sleep(1.0)
-            if pending_messages.due():
+            if not runtime_stats["warmup_done"]:
+                continue
+            if pending_messages.due() and time.monotonic() >= runtime_stats.get("retry_at", 0):
                 await flush_pending_now()
+            if time.monotonic() >= runtime_stats.get("next_snapshot", 0):
+                runtime_stats["next_snapshot"] = time.monotonic() + 30
                 await maybe_save_snapshot()
 
     runner = None
     warmup_task = None
     pending_flush_task = None
     telethon_watchdog_task = None
+    services = []
 
     try:
         await tg.connect()
@@ -1075,52 +1096,44 @@ async def main():
         runtime_stats["telethon_connected"] = True
         await tg.get_dialogs()
 
-        # Восстановление после деплоя: снепшот из «Избранного» переживает
-        # эфемерный диск. Курсор кладём в storage, чтобы warmup ниже не
-        # гонял в Gemini уже обработанные сообщения.
-        try:
-            snap = await snapshot_store.load()
-        except Exception as exc:
-            log.warning("snapshot load failed: %s", type(exc).__name__)
-            snap = None
+        snap = await snapshot_store.load()
         if snap is not None:
-            try:
-                snap_events = [
-                    Event(
-                        float(e["ts"]),
-                        float(e["lat"]),
-                        float(e["lon"]),
-                        str(e.get("place") or ""),
-                        str(e.get("kind") or "van"),
-                        int(e.get("confirmations") or 1),
-                    )
-                    for e in (snap.get("events") or [])
-                    if isinstance(e, dict) and "ts" in e and "lat" in e and "lon" in e
-                ]
-                restored = store.load_events(snap_events) if snap_events else 0
-                snap_cursors = {
-                    int(k): int(v) for k, v in (snap.get("cursors") or {}).items() if str(k).lstrip("-").isdigit()
-                }
-                if snap_cursors:
-                    await storage.set_cursors(snap_cursors)
-                snap_notified = 0
-                for _raw_uid in snap.get("notified_user_ids") or []:
-                    try:
-                        _nuid = int(_raw_uid)
-                    except (TypeError, ValueError):
-                        continue
-                    bot_module._NOTIFIED_NEW_USERS.add(_nuid)
-                    await storage.mark_user_notified(_nuid)
-                    snap_notified += 1
-                log.info(
-                    "восстановлено из Telegram-снепшота: отметок в БД=%d, в store=%d, курсоров=%d, уведомлённых юзеров=%d",
-                    len(snap_events),
-                    restored,
-                    len(snap_cursors),
-                    snap_notified,
+            await restore_snapshot(storage, snap)
+        for cid, mid, points in await storage.load_refs():
+            msg_events[cid, mid] = [tuple(point) for point in points]
+        persisted_events = await storage.load_events(time.time() - ttl_horizon)
+        if persisted_events:
+            loaded_count = store.load_events(persisted_events)
+            log.info("восстановлено отметок из БД: %d", loaded_count)
+
+        for row in await storage.load_users():
+            uid = int(row["user_id"])
+            known_users.add(uid)
+            # Уже существующие юзеры админу не «новы»: помечаем уведомлёнными
+            # (в памяти и в реестре), чтобы после purge они не пришли снова.
+            bot_module._NOTIFIED_NEW_USERS.add(uid)
+            await storage.mark_user_notified(uid)
+            bot_module.USER_LABELS[uid] = str(row["label"])
+            if row["origin_lat"] is not None and row["origin_lon"] is not None:
+                user_origins[uid] = (float(row["origin_lat"]), float(row["origin_lon"]))
+            if row["home_lat"] is not None and row["home_lon"] is not None:
+                user_places.setdefault(uid, {})["home"] = (
+                    float(row["home_lat"]),
+                    float(row["home_lon"]),
+                    str(row["home_label"] or "Дом"),
                 )
-            except Exception as exc:
-                log.warning("snapshot apply failed: %s", type(exc).__name__)
+            if row["work_lat"] is not None and row["work_lon"] is not None:
+                user_places.setdefault(uid, {})["work"] = (
+                    float(row["work_lat"]),
+                    float(row["work_lon"]),
+                    str(row["work_label"] or "Работа"),
+                )
+            if row["radius_m"] is not None:
+                user_radii[uid] = int(row["radius_m"])
+            user_alerts[uid] = bool(row["alerts_enabled"])
+
+        for _notified_uid in await storage.load_notified_users():
+            bot_module._NOTIFIED_NEW_USERS.add(int(_notified_uid))
 
         async def on_new_message(ev):
             runtime_stats["last_group_msg_ts"] = time.time()
@@ -1152,7 +1165,8 @@ async def main():
                         "ts": ev.message.date.timestamp(),
                         "chat_id": ev.chat_id,
                         "msg_id": ev.message.id,
-                        "reply_to_msg_id": None,
+                        "reply_to_msg_id": getattr(ev.message, "reply_to_msg_id", None),
+                        "received_ts": time.time(),
                         "is_edit": True,
                     }
                 )
@@ -1221,15 +1235,31 @@ async def main():
 
         telethon_watchdog_task = asyncio.create_task(watch_telethon_status())
         log.info("запущено: слежу за %d групп(ами)", len(config.GROUPS))
-        await asyncio.gather(tg.run_until_disconnected(), dp.start_polling(bot))
+        services = [asyncio.ensure_future(tg.run_until_disconnected()),
+                    asyncio.create_task(dp.start_polling(bot, close_bot_session=False)),
+                    pending_flush_task, telethon_watchdog_task]
+        # An exited poller or failed worker must not leave a healthy-looking process.
+        watched = set(services + [warmup_task])
+        while watched:
+            done, watched = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if done != {warmup_task}:
+                break
     finally:
-        for task in (warmup_task, pending_flush_task, telethon_watchdog_task):
-            if task is not None and not task.done():
-                task.cancel()
-        try:
-            await asyncio.wait_for(maybe_save_snapshot(force=True), timeout=10)
-        except Exception:
-            pass
+        tasks = {t for t in [*services, warmup_task, pending_flush_task, telethon_watchdog_task] if t}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if runtime_stats["warmup_done"]:
+            try:
+                await asyncio.wait_for(flush_pending_now(), timeout=5)
+            except asyncio.TimeoutError:
+                log.warning("shutdown flush timed out")
+            try:
+                await asyncio.wait_for(maybe_save_snapshot(force=True), timeout=10)
+            except asyncio.TimeoutError:
+                log.warning("shutdown snapshot timed out")
         if runner is not None:
             await runner.cleanup()
         if tg.is_connected():

@@ -39,8 +39,8 @@ CITY_LAT = float(os.getenv("CITY_LAT") or 46.4825)
 CITY_LON = float(os.getenv("CITY_LON") or 30.7233)
 CITY_RADIUS_KM = float(os.getenv("CITY_RADIUS_KM") or 40)
 
-TTL_MINUTES = int(os.getenv("TTL_MINUTES") or 60)
-CHECKPOINT_TTL_MINUTES = int(os.getenv("CHECKPOINT_TTL_MINUTES") or 90)
+TTL_MINUTES = int(os.getenv("TTL_MINUTES") or 30)
+CHECKPOINT_TTL_MINUTES = int(os.getenv("CHECKPOINT_TTL_MINUTES") or 60)
 AVOID_RADIUS_M = int(os.getenv("AVOID_RADIUS_M") or 350)
 # Живые сообщения чата не шлём в Gemini по одному: копим буфер и разбираем
 # батчем раз в GROUP_FLUSH_SECONDS или по достижении GROUP_FLUSH_BATCH_SIZE.
@@ -50,7 +50,7 @@ GROUP_FLUSH_SECONDS = int(os.getenv("GROUP_FLUSH_SECONDS") or 120)
 # Сколько последних сообщений брать в warmup после (ре)старта. Деплой на
 # бесплатном Render стирает локальную БД, поэтому warmup — единственный
 # способ восстановить отметки. 80 сообщений в активном чате покрывают
-# лишь последние минуты, а окно восстановления — весь TTL (90 мин).
+# лишь последние минуты, а окно восстановления — весь TTL (60 мин).
 WARMUP_LIMIT_PER_GROUP = int(os.getenv("WARMUP_LIMIT_PER_GROUP") or 400)
 GROUP_FLUSH_BATCH_SIZE = int(os.getenv("GROUP_FLUSH_BATCH_SIZE") or 15)
 WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")

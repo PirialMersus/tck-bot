@@ -17,12 +17,14 @@ STATUSES = {"active", "cleared"}
 
 SYSTEM = """Тебе дают одно сообщение из городского чата (город: __CITY__).
 Найди в нём указания на места, где замечены мобильные группы оповещения ТЦК, их микроавтобусы
-(«бусик», «бус», «газель», «оливки», «тучи», «зелёные» и т.п.), патрули или блокпосты.
+(«бусик», «бус», «газель», «оливки», «тучи», «зелёные» и т.п.), патрули именно ТЦК или блокпосты.
 
 Верни СТРОГО JSON без пояснений и без markdown:
 {"events":[{"place":"место как в сообщении","place_normalized":"актуальная улица или ориентир на украинском, __CITY__","kind":"van|patrol|checkpoint","status":"active|cleared","minutes_ago":0}]}
 
 Правила:
+- kind="van" — микроавтобус/автомобиль ТЦК; kind="patrol" — только патруль или мобильная группа именно ТЦК; kind="checkpoint" — блокпост.
+- Не считай событием обычные патрули полиции, ДПС, Нацполиции, «копов» и любые другие патрули, не относящиеся к ТЦК. Если из сообщения не следует, что патруль принадлежит ТЦК, не добавляй его.
 - Если написано старое/советское или русское название улицы (например, Екатерининская -> Європейська, Пушкинская -> Італійська, Жуковского -> Святослава Караванського, Бунина -> Політехнічна, пр-т Гагарина -> пр-т Лесі Українки, Добровольского -> пр-т Володимира Великого, Днепропетровская дорога -> Семена Палія), в place_normalized укажи актуальное современное название на украинском.
 - status = "cleared", если пишут, что уехали, чисто, никого нет, снялись.
 - minutes_ago: если сказано, сколько минут или часов назад, переведи в минуты; иначе 0.
@@ -31,7 +33,8 @@ SYSTEM = """Тебе дают одно сообщение из городско�
 - Город по умолчанию __CITY__."""
 
 BATCH_SYSTEM = """Тебе дают пронумерованный список сообщений из городского чата (город: __CITY__).
-Для каждого сообщения с индексом id найди указания на места, где замечены мобильные группы ТЦК, микроавтобусы, патрули или блокпосты, либо сообщения об их уезде (status = "cleared").
+Для каждого сообщения с индексом id найди указания на места, где замечены мобильные группы ТЦК, их микроавтобусы, патрули именно ТЦК или блокпосты, либо сообщения об их уезде (status = "cleared").
+Не включай обычные патрули полиции, ДПС, Нацполиции, «копов» или другие патрули, не относящиеся к ТЦК: kind="patrol" допустим только для патруля/мобильной группы ТЦК.
 Если в сообщении нет конкретного места (вопрос, флуд, шутка), не включай его в массив results или верни пустой events.
 В place_normalized указывай современное актуальное название улицы/ориентира на украинском языке.
 Верни СТРОГО JSON формата:
@@ -42,7 +45,11 @@ EVENT_ITEM_SCHEMA = {
     "properties": {
         "place": {"type": "STRING"},
         "place_normalized": {"type": "STRING"},
-        "kind": {"type": "STRING", "enum": ["van", "patrol", "checkpoint"]},
+        "kind": {
+            "type": "STRING",
+            "enum": ["van", "patrol", "checkpoint"],
+            "description": "van — микроавтобус ТЦК; patrol — только патруль/мобильная группа ТЦК; checkpoint — блокпост",
+        },
         "status": {"type": "STRING", "enum": ["active", "cleared"]},
         "minutes_ago": {"type": "INTEGER"},
     },
@@ -123,6 +130,15 @@ FACT_SIGNAL_RE = re.compile(
 
 CLEARED_REPLY_RE = re.compile(
     r"\b(?:чисто|уехали|уехал|поехали|поехал|пусто|никого|снялись|знялись|разъехались|роз'?їхались|поїхали|поїхав|вільно|свободно|ушли|проехали|нету|нет\s+никого|нема|немає)\b",
+    flags=re.IGNORECASE,
+)
+
+TCK_SIGNAL_RE = re.compile(
+    r"(?:\bтцк\w*|\bбус\w*|\bгазел\w*|\bоливк\w*|\bтуч\w*|\bзелен\w*|\bзелён\w*|\bвоенкомат\w*|\bвійськкомат\w*|\bповестк\w*)",
+    flags=re.IGNORECASE,
+)
+POLICE_SIGNAL_RE = re.compile(
+    r"(?:\bполици\w*|\bполіци\w*|\bполицей\w*|\bполіцей\w*|\bдпс\b|\bкоп(?:ы|и|ов|а)?\b|\bмусор\w*)",
     flags=re.IGNORECASE,
 )
 
@@ -348,6 +364,21 @@ def clean(data: dict) -> list[dict]:
     return out
 
 
+def _drop_non_tck_police_events(items: list[dict], text: str) -> list[dict]:
+    """Страховка от того, что модель всё же вернёт полицейский патруль.
+
+    Если в сообщении речь только о полиции/ДПС и нет признаков ТЦК,
+    оставляем разве что блокпост. Иначе обычный патруль стал бы
+    отметкой «Патруль (ТЦК)» и попал бы на карту и в объезд.
+    """
+    if not items:
+        return items
+    low = text or ""
+    if not POLICE_SIGNAL_RE.search(low) or TCK_SIGNAL_RE.search(low):
+        return items
+    return [item for item in items if item.get("kind") == "checkpoint"]
+
+
 def _strip_chat_noise(text: str) -> str:
     s = re.sub(r"[\u200b-\u200d\ufeff]", "", text or "")
     s = re.split(r"(?:Для связи:|Вступить\s+@|https?://t\.me/|t\.me/)", s, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -373,19 +404,21 @@ def _fallback_extract_local(text: str) -> list[dict]:
         return []
     low = clean_text.lower()
 
-    has_threat = bool(
-        re.search(
-            r"(?:блокпост|\bбп\b|\bтцк\b|бус|газель|олив|туч|патрул|мусора|транспорт\s+тцк|проверка\s+документов)",
-            low,
-        )
-    )
+    has_checkpoint = bool(re.search(r"(?:блокпост|\bбп\b)", low))
+    has_tck_signal = bool(TCK_SIGNAL_RE.search(low))
     is_cleared = bool(CLEARED_REPLY_RE.search(low)) and not NEGATION_RE.search(low)
+    has_threat = has_checkpoint or has_tck_signal
     if not has_threat and not is_cleared:
         return []
+    # «Полиция патрулирует» и прочие обычные патрули — не отметка.
+    # Явное «чисто/уехали» без признаков ТЦК оставляем для снятия старой
+    # отметки, но сообщения именно про полицию не должны ничего удалять.
+    if not has_threat and POLICE_SIGNAL_RE.search(low):
+        return []
 
-    if re.search(r"(?:блокпост|\bбп\b)", low):
+    if has_checkpoint:
         kind = "checkpoint"
-    elif re.search(r"(?:патрул|пеш|мусора)", low):
+    elif re.search(r"(?:патрул|пеш)", low):
         kind = "patrol"
     else:
         kind = "van"
@@ -520,6 +553,7 @@ async def extract(text: str, http: httpx.AsyncClient | None = None) -> list[dict
         raw = await _post_gemini(payload, http=http, purpose="extract")
         if raw:
             parsed = clean(_loads(raw))
+            parsed = _drop_non_tck_police_events(parsed, text)
             if parsed:
                 return parsed
     except Exception as exc:
@@ -548,15 +582,26 @@ async def extract_batch(items: list[tuple[int, str]], http: httpx.AsyncClient | 
             return {}
         parsed = _loads(raw)
         out: dict[int, list[dict]] = {}
-        for entry in parsed.get("results") or []:
+        texts_by_id = {int(idx): text for idx, text in items}
+        results = parsed.get("results")
+        if not isinstance(results, list):
+            return {}
+        for entry in results:
             if not isinstance(entry, dict):
                 continue
             try:
                 entry_id = int(entry.get("id"))
             except (TypeError, ValueError):
                 continue
-            out[entry_id] = clean({"events": entry.get("events") or []})
-        return out
+            if entry_id not in texts_by_id or not isinstance(entry.get("events"), list):
+                continue
+            cleaned = clean({"events": entry["events"]})
+            out[entry_id] = _drop_non_tck_police_events(cleaned, texts_by_id.get(entry_id, ""))
+        # BATCH_SYSTEM permits omitting messages without events. A valid empty
+        # result must not trigger a separate Gemini call for every input.
+        if results and not out:
+            return {}
+        return {idx: out.get(idx, []) for idx in texts_by_id}
     except Exception as exc:
         log.warning("extract_batch failed: %s", type(exc).__name__)
         return {}

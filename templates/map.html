@@ -179,6 +179,7 @@
     z-index: 999;
     flex: 0 0 auto;
   }
+  .route-drawer.open ~ .map-wrap .empty-card { display: none; }
   .route-drawer.open {
     display: flex;
   }
@@ -333,6 +334,7 @@
   .dot-patrol { background: #ea580c; }
   .dot-bp { background: #7e22ce; border-radius: 3px; transform: rotate(45deg); }
   .empty-card {
+    pointer-events: none;
     position: absolute;
     left: 50%;
     top: 50%;
@@ -598,7 +600,7 @@
       <div class="legend-row"><span class="dot dot-van"></span><span><b>Т</b> — микроавтобус ТЦК</span></div>
       <div class="legend-row"><span class="dot dot-patrol"></span><span><b>П</b> — патруль ТЦК</span></div>
       <div class="legend-row"><span class="dot dot-bp"></span><span><b>Б</b> — блокпост</span></div>
-      <div class="legend-row"><span style="font-size:11px;color:var(--muted)">Яркое кольцо — до 15 мин, бледное — старше 40 мин. Нажмите на карту для выбора точки.</span></div>
+      <div class="legend-row"><span style="font-size:11px;color:var(--muted)">ТЦК — 30 мин, блокпосты — 60 мин. Яркое кольцо — до 15 мин. Нажмите на карту для выбора точки.</span></div>
     </div>
     <button class="legend-toggle" id="legendToggle">Легенда</button>
   </div>
@@ -1009,6 +1011,73 @@ if (typeof L === "undefined") {
     }
   }
 
+  function renderRouteResult(data) {
+    if (!data || !data.origin || !data.destination) return;
+    originCoord = [Number(data.origin.lat), Number(data.origin.lon)];
+    destCoord = [Number(data.destination.lat), Number(data.destination.lon)];
+    renderEndpointsOnly();
+
+    if (data.detoured && Array.isArray(data.baseline_coords) && data.baseline_coords.length >= 2) {
+      const baseLatLngs = data.baseline_coords.map((c) => [c[1], c[0]]);
+      L.polyline(baseLatLngs, { color: "#ef4444", weight: 3, opacity: 0.75, dashArray: "8 6" }).addTo(routeLayer);
+    }
+
+    const mainLatLngs = (data.route_coords || []).map((c) => [c[1], c[0]]);
+    const routeColor = data.still_count === 0 ? "#16a34a" : "#d97706";
+    let routePolyline = null;
+    if (mainLatLngs.length >= 2) {
+      routePolyline = L.polyline(mainLatLngs, { color: routeColor, weight: 6, opacity: 0.9 }).addTo(routeLayer);
+    }
+    if (routePolyline) {
+      map.fitBounds(routePolyline.getBounds().pad(0.14));
+    } else if (originCoord && destCoord) {
+      map.fitBounds(L.latLngBounds([originCoord, destCoord]).pad(0.14));
+    }
+
+    const km = (Number(data.distance_m) / 1000).toFixed(1);
+    const mins = Math.round(Number(data.duration_s) / 60);
+    let statusLine = "На маршруте нет отметок: " + km + " км · ~" + mins + " мин";
+    if (data.detoured && data.still_count === 0) {
+      statusLine = "🛡 Объезд построен: " + km + " км · ~" + mins + " мин (обойдено отметок: " + data.hits_count + ")";
+    } else if (data.still_count > 0) {
+      statusLine = "⚠️ Рядом остаются отметки (" + data.still_count + "): " + km + " км · ~" + mins + " мин";
+    }
+
+    const summaryEl = document.getElementById("routeSummary");
+    summaryEl.innerHTML = escapeHtml(statusLine);
+    const links = [];
+    if (data.google_url) {
+      links.push("<a href='" + escapeHtml(data.google_url) + "' target='_blank' rel='noopener'>📍 Google Maps</a>");
+    }
+    if (data.waze_url) {
+      links.push("<a href='" + escapeHtml(data.waze_url) + "' target='_blank' rel='noopener'>🚗 Waze</a>");
+    }
+    if (links.length) {
+      summaryEl.innerHTML += "<div class='route-links'>" + links.join("") + "</div>";
+    }
+    summaryEl.classList.add("visible");
+  }
+
+  function applyInitialRoute() {
+    const initialRoute = INITIAL_DATA && INITIAL_DATA.route;
+    if (!initialRoute || !initialRoute.origin || !initialRoute.destination) return;
+    const radius = Number(initialRoute.radius_m);
+    if (radius) {
+      selectedRadius = radius;
+      document.querySelectorAll(".r-btn").forEach((btn) => {
+        btn.classList.toggle("active", Number(btn.dataset.radius) === radius);
+      });
+    }
+    document.getElementById("originInput").value = initialRoute.origin_label
+      || Number(initialRoute.origin.lat).toFixed(5) + ", " + Number(initialRoute.origin.lon).toFixed(5);
+    document.getElementById("destInput").value = initialRoute.dest_label
+      || Number(initialRoute.destination.lat).toFixed(5) + ", " + Number(initialRoute.destination.lon).toFixed(5);
+    document.getElementById("routeDrawer").classList.add("open");
+    document.getElementById("toggleRouteBtn").classList.add("active");
+    renderRouteResult(initialRoute);
+    setTimeout(() => map.invalidateSize(), 60);
+  }
+
   async function buildInteractiveRoute() {
     const summaryEl = document.getElementById("routeSummary");
     const originText = document.getElementById("originInput").value.trim();
@@ -1044,36 +1113,7 @@ if (typeof L === "undefined") {
         return;
       }
 
-      originCoord = [data.origin.lat, data.origin.lon];
-      destCoord = [data.destination.lat, data.destination.lon];
-      renderEndpointsOnly();
-
-      if (data.detoured && Array.isArray(data.baseline_coords) && data.baseline_coords.length >= 2) {
-        const baseLatLngs = data.baseline_coords.map((c) => [c[1], c[0]]);
-        L.polyline(baseLatLngs, { color: "#ef4444", weight: 3, opacity: 0.75, dashArray: "8 6" }).addTo(routeLayer);
-      }
-
-      const mainLatLngs = (data.route_coords || []).map((c) => [c[1], c[0]]);
-      const routeColor = data.still_count === 0 ? "#16a34a" : "#d97706";
-      if (mainLatLngs.length >= 2) {
-        const poly = L.polyline(mainLatLngs, { color: routeColor, weight: 6, opacity: 0.9 }).addTo(routeLayer);
-        map.fitBounds(poly.getBounds().pad(0.14));
-      }
-
-      const km = (data.distance_m / 1000).toFixed(1);
-      const mins = Math.round(data.duration_s / 60);
-      let statusLine = "🛡 Безопасный проезд: " + km + " км · ~" + mins + " мин";
-      if (data.detoured && data.still_count === 0) {
-        statusLine = "🛡 Объезд построен: " + km + " км · ~" + mins + " мин (обойдено отметок: " + data.hits_count + ")";
-      } else if (data.still_count > 0) {
-        statusLine = "⚠️ Рядом остаются отметки (" + data.still_count + "): " + km + " км · ~" + mins + " мин";
-      }
-
-      summaryEl.innerHTML = escapeHtml(statusLine)
-        + "<div class='route-links'>"
-        + "<a href='" + escapeHtml(data.google_url) + "' target='_blank' rel='noopener'>📍 Google Maps</a>"
-        + "<a href='" + escapeHtml(data.waze_url) + "' target='_blank' rel='noopener'>🚗 Waze</a>"
-        + "</div>";
+      renderRouteResult(data);
     } catch (err) {
       summaryEl.textContent = "Ошибка сети при расчёте маршрута.";
     }
@@ -1199,6 +1239,7 @@ if (typeof L === "undefined") {
   } else {
     loadEvents();
   }
+  if (lastData && lastData.route) applyInitialRoute();
   setInterval(() => {
     if (document.visibilityState === "visible") loadEvents();
   }, 45000);

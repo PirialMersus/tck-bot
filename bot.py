@@ -285,9 +285,9 @@ def _format_events_list(items: list, now: float | None = None) -> str:
     others = [(idx, e) for idx, e in numbered_items if e.kind != "checkpoint"]
     sections = []
     if checkpoints:
-        sections.append("🧱 Блокпосты (за 1.5 ч):\n" + "\n".join(_line(e, index=idx, now=cur) for idx, e in checkpoints))
+        sections.append("🧱 Блокпосты (за 1 ч):\n" + "\n".join(_line(e, index=idx, now=cur) for idx, e in checkpoints))
     if others:
-        sections.append("🚐 ТЦК и патрули (за 1 ч):\n" + "\n".join(_line(e, index=idx, now=cur) for idx, e in others))
+        sections.append("🚐 ТЦК и патрули ТЦК (за 30 мин):\n" + "\n".join(_line(e, index=idx, now=cur) for idx, e in others))
     full_text = "\n\n".join(sections)
     if len(full_text) <= 3900:
         return full_text
@@ -571,8 +571,13 @@ def _route_inline_markup(
     ]
     extra_row = []
     if config.WEBAPP_URL.startswith("https://"):
-        map_url = append_map_token(config.WEBAPP_URL, user_id, config.BOT_TOKEN)
-        extra_row.append(InlineKeyboardButton(text="🗺 Интерактивная карта", web_app=WebAppInfo(url=map_url)))
+        map_url = append_map_token(
+            config.WEBAPP_URL,
+            user_id,
+            config.BOT_TOKEN,
+            params={"route": "1"},
+        )
+        extra_row.append(InlineKeyboardButton(text="🗺 Маршрут на карте", web_app=WebAppInfo(url=map_url)))
     if used_saved_origin:
         extra_row.append(InlineKeyboardButton(text="🗑 Сбросить старт", callback_data="origin:clear"))
     if extra_row:
@@ -887,15 +892,6 @@ async def _execute_and_send_route(
         or (user_radii.get(user_id) if (user_id is not None and user_radii) else None)
         or config.AVOID_RADIUS_M
     )
-    if last_route_requests is not None and user_id is not None:
-        last_route_requests[user_id] = {
-            "origin": origin,
-            "dest": dest,
-            "origin_label": origin_label,
-            "dest_label": dest_label,
-            "used_saved_origin": used_saved_origin,
-        }
-
     await _flush_pending_group_messages(store)
     active_events = store.active()
     try:
@@ -912,15 +908,6 @@ async def _execute_and_send_route(
         )
         await _safe_answer(message, err_str, user_origins, known_users, storage=storage, target_user=actor)
         return False, err_str
-
-    if active_route_watches is not None and user_id is not None:
-        active_route_watches[user_id] = {
-            "coords": res.route.coords,
-            "dest_label": dest_label,
-            "radius_m": radius_m,
-            "created_ts": time.time(),
-            "alerted": set(),
-        }
 
     r, b = res.route, res.baseline
     km, mins = r.distance_m / 1000, round(r.duration_s / 60)
@@ -980,14 +967,15 @@ async def _execute_and_send_route(
             return False, "forbidden"
         photo = BufferedInputFile(map_img, filename="route.jpg")
         if len(body) <= 1024:
-            await _safe_answer_photo(message, photo, body, user_origins, known_users, storage=storage, target_user=actor, reply_markup=inline_kb)
+            delivered = await _safe_answer_photo(message, photo, body, user_origins, known_users, storage=storage, target_user=actor, reply_markup=inline_kb)
         else:
             compact_caption = (
                 f"{short_summary}\n\n"
                 f"📋 Отметок в обходе/рядом: {len(res.hits)} (подробный список ниже)\n"
                 "⚠️ Данные из чатов могут быть неточными."
             )[:1024]
-            if await _safe_answer_photo(message, photo, compact_caption, user_origins, known_users, storage=storage, target_user=actor, reply_markup=inline_kb):
+            delivered = await _safe_answer_photo(message, photo, compact_caption, user_origins, known_users, storage=storage, target_user=actor, reply_markup=inline_kb)
+            if delivered:
                 details_only = body.split("\n\n", 1)[1] if "\n\n" in body else body
                 await _safe_answer(
                     message,
@@ -998,20 +986,59 @@ async def _execute_and_send_route(
                     target_user=actor,
                     disable_web_page_preview=True,
                 )
-        await _safe_delete_status(status_msg)
-        return True, ""
-
-    await _safe_answer(
-        message,
-        body[:4000],
-        user_origins,
-        known_users,
-        storage=storage,
-        target_user=actor,
-        disable_web_page_preview=True,
-        reply_markup=inline_kb,
-    )
+    else:
+        delivered = await _safe_answer(
+            message, body[:4000], user_origins, known_users, storage=storage,
+            target_user=actor, disable_web_page_preview=True, reply_markup=inline_kb,
+        )
     await _safe_delete_status(status_msg)
+    if not delivered:
+        return False, "Не удалось отправить маршрут в Telegram."
+
+    if last_route_requests is not None and user_id is not None:
+        last_route_requests[user_id] = {
+            "origin": origin,
+            "dest": dest,
+            "origin_label": origin_label,
+            "dest_label": dest_label,
+            "used_saved_origin": used_saved_origin,
+        }
+
+    if active_route_watches is not None and user_id is not None:
+        active_route_watches[user_id] = {
+            "coords": res.route.coords,
+            "dest_label": dest_label,
+            "radius_m": radius_m,
+            "created_ts": time.time(),
+            "alerted": set(),
+        }
+
+    # Снимок последнего маршрута для интерактивной карты: кнопка под
+    # мини-картой открывает /map?route=1, и страница сразу рисует этот маршрут.
+    if last_route_requests is not None and user_id is not None:
+        last_route_requests[user_id]["route_view"] = {
+            "origin": {"lat": origin[0], "lon": origin[1]},
+            "destination": {"lat": dest[0], "lon": dest[1]},
+            "origin_label": origin_label,
+            "dest_label": dest_label,
+            "radius_m": radius_m,
+            "distance_m": res.route.distance_m,
+            "duration_s": res.route.duration_s,
+            "detoured": res.detoured,
+            "hits_count": len(res.hits),
+            "still_count": len(res.still),
+            "route_coords": res.route.coords,
+            "baseline_coords": res.baseline.coords,
+            "google_url": google_link(
+                origin,
+                dest,
+                res.route.coords,
+                with_waypoints=res.detoured,
+                baseline_coords=res.baseline.coords,
+            ),
+            "waze_url": waze_link(dest),
+        }
+
     return True, ""
 
 
@@ -1191,9 +1218,11 @@ async def on_admin_reply_callback(callback: CallbackQuery):
 
 
 @router.callback_query(F.data == "origin:clear")
-async def on_origin_clear_callback(callback: CallbackQuery, user_origins: dict):
+async def on_origin_clear_callback(callback: CallbackQuery, user_origins: dict, storage=None):
     user_id = callback.from_user.id if callback.from_user else None
     if user_id is not None:
+        if storage is not None:
+            await storage.set_user_origin(user_id, None, None)
         user_origins.pop(user_id, None)
         USER_ORIGIN_META.pop(user_id, None)
     await callback.answer("Точка старта сброшена")
@@ -1871,9 +1900,10 @@ async def on_admin_add_event(
         await _safe_answer(message, f"Не удалось найти место: {err}", user_origins, known_users, storage=storage)
         return
     ev = Event(time.time(), pos[0], pos[1], place, kind)
-    added = store.add(ev)
-    if storage is not None:
-        await storage.save_events(store.active())
+    async with store.write_lock:
+        added = store.add(ev)
+        if storage is not None:
+            await storage.save_events(store.active())
     verb = "добавлена" if added else "обновлена"
     await _safe_answer(
         message,
@@ -1914,9 +1944,10 @@ async def on_admin_remove_event(
     if not pos:
         await _safe_answer(message, f"Не удалось найти место: {err}", user_origins, known_users, storage=storage)
         return
-    removed = store.remove_near(pos[0], pos[1], 350)
-    if storage is not None and removed > 0:
-        await storage.save_events(store.active())
+    async with store.write_lock:
+        removed = store.remove_near(pos[0], pos[1], 350)
+        if storage is not None and removed > 0:
+            await storage.save_events(store.active())
     await _safe_answer(message, f"🧹 Удалено отметок рядом с точкой: {removed}", user_origins, known_users, storage=storage)
 
 
@@ -2060,17 +2091,13 @@ async def on_text(
 
     text = message.text.strip()
     parsed = parse_route_parts(text)
-    if parsed is None and not saved_origin:
+    awaiting_origin = await _is_awaiting_origin_address(state)
+    if parsed is None and not saved_origin and not awaiting_origin:
         parsed = await extract_route_points(text, http=http, storage=storage)
 
-    # Юзер нажал «📍 Моя геопозиция» и теперь пишет адрес одним
-    # сообщением: без сохранённого «откуда» одиночный адрес раньше
-    # уходил в петлю «Сначала нажмите Моя геопозиция…». Теперь такой
-    # адрес запоминаем как точку отправления и спрашиваем «куда».
-    # Если сохранённый старт уже есть — состояние ожидания снимаем
-    # и идём обычным путём (текст — это адрес назначения).
-    if await _is_awaiting_origin_address(state):
-        if parsed is not None or saved_origin:
+    # Явный запрос смены старта действует и при уже сохранённой точке.
+    if awaiting_origin:
+        if parsed is not None:
             await _clear_support_mode(user_id, state)
         else:
             o, o_info = await _resolve(http, text, cache, storage=storage, user_id=user_id, user_places=user_places)
