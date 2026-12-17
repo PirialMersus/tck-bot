@@ -70,3 +70,14 @@ def test_map_badge_and_zoom():
     base = [(200, 200), (400, 200)]
     map_render._draw_detour_time_badge(draw, base + [(300, 400)] + base, base, result, [])
     assert img.getbbox() is not None
+
+
+def test_patrol_labels_identify_tck():
+    import bot
+
+    assert bot.KIND_RU["patrol"] == "патруль ТЦК"
+    assert "патрулей ТЦК" in bot.HELP and "патрулей ТЦК" in bot.BOT_DESCRIPTION
+    labels = {item["icon"]: item["label"] for item in map_render._event_legend_items()}
+    assert labels["patrol"] == "П: Патруль ТЦК"
+    page = map_render.build_interactive_map_html()
+    assert "Патруль ТЦК" in page and "патруль ТЦК" in page

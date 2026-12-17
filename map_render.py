@@ -510,7 +510,7 @@ def _draw_hud_chrome(draw: ImageDraw.ImageDraw, status_title: str, detail: str, 
 def _event_legend_items() -> list[dict]:
     return [
         {"icon": "van", "icon_w": 18, "label": "Т: Бус ТЦК"},
-        {"icon": "patrol", "icon_w": 18, "label": "П: Патруль"},
+        {"icon": "patrol", "icon_w": 18, "label": "П: Патруль ТЦК"},
         {"icon": "checkpoint", "icon_w": 18, "label": "Б: Блокпост"},
     ]
 
@@ -649,7 +649,7 @@ def _draw_event_markers_and_labels(
 
     for _neg_neighbors, idx, ev, ex, ey in label_order:
         scale, _ = _freshness_scale(ev.ts, now)
-        tag = "БП" if ev.kind == "checkpoint" else ("Патр." if ev.kind == "patrol" else "ТЦК")
+        tag = "БП" if ev.kind == "checkpoint" else ("Патруль ТЦК" if ev.kind == "patrol" else "ТЦК")
         base_rgb, _, _ = _event_palette(ev.kind)
         bg = _scale_alpha((*base_rgb, 232), max(0.72, scale), min_alpha=165)
         conf_suffix = f" ×{ev.confirmations}" if getattr(ev, "confirmations", 1) > 1 else ""
