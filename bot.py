@@ -75,6 +75,7 @@ BOT_SHORT_DESCRIPTION = (
 BOT_COMMANDS = [
     BotCommand(command="start", description="Главное меню и инструкция"),
     BotCommand(command="events", description="Активные отметки на карте"),
+    BotCommand(command="map", description="Интерактивная карта отметок"),
     BotCommand(command="help", description="Справка по использованию"),
     BotCommand(command="support", description="Написать разработчику"),
     BotCommand(command="home", description="Задать или поехать домой"),
@@ -85,6 +86,7 @@ BOT_COMMANDS = [
 
 BTN_LOCATION = "📍 Моя геопозиция"
 BTN_EVENTS = "📡 Активные отметки"
+BTN_MAP = "🗺 Карта"
 BTN_REPEAT = "🔄 Повторить"
 BTN_HELP = "❓ Помощь"
 # Редкие «Инструкция»/«Поддержка» объединены в одну кнопку «Помощь»:
@@ -105,7 +107,7 @@ BASE_KEYBOARD_ROWS = [
     # BTN_REPEAT («Повторить») с нижней клавиатуры убрали: она дублировала
     # инлайн-кнопку «Перестроить маршрут» на карточке маршрута и команду
     # /repeat. Сама кнопка и обработчик остались для старых клавиатур.
-    [KeyboardButton(text=BTN_HELP)],
+    [KeyboardButton(text=BTN_MAP), KeyboardButton(text=BTN_HELP)],
 ]
 
 
@@ -1387,6 +1389,43 @@ async def on_events(
     )
 
 
+@router.message(Command("map"))
+@router.message(F.text == BTN_MAP)
+async def on_map(
+    message: Message,
+    store,
+    user_origins: dict,
+    known_users: set,
+    storage=None,
+):
+    user_id = message.from_user.id if message.from_user else None
+    if not _is_access_allowed(user_id):
+        return
+    await _ensure_user_registered(message.from_user, message.bot, known_users, storage=storage)
+    await _flush_pending_group_messages(store)
+    markup = _interactive_map_markup(user_id)
+    if markup is None:
+        await _safe_answer(
+            message,
+            "🗺 Интерактивная карта сейчас недоступна на сервере.\n"
+            "Список активных отметок — кнопкой «📡 Активные отметки».",
+            user_origins,
+            known_users,
+            storage=storage,
+            reply_markup=_keyboard_for_user(user_id),
+        )
+        return
+    await _safe_answer(
+        message,
+        "🗺 Интерактивная карта активных отметок — нажмите кнопку ниже.\n"
+        "Внутри: 🎯 — ваша геопозиция для маршрута, +/− — масштаб, тап по карте — точка назначения.",
+        user_origins,
+        known_users,
+        storage=storage,
+        reply_markup=markup,
+    )
+
+
 @router.callback_query(F.data == "events:refresh")
 async def on_events_refresh_callback(
     callback: CallbackQuery,
@@ -2032,6 +2071,18 @@ async def on_location_button(
         storage=storage,
         reply_markup=_keyboard_for_user(user_id),
     )
+    # Запасной путь для клиентов, где вложения с геопозицией не работают:
+    # внутри веб-приложения геопозиция берётся браузером по кнопке 🎯.
+    map_markup = _interactive_map_markup(user_id)
+    if map_markup is not None:
+        await _safe_answer(
+            message,
+            "🗺 Если вложения в вашем клиенте не работают — откройте карту и нажмите там 🎯.",
+            user_origins,
+            known_users,
+            storage=storage,
+            reply_markup=map_markup,
+        )
 
 
 @router.message(F.text & ~F.text.startswith("/"))

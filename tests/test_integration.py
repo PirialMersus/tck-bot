@@ -1553,13 +1553,13 @@ def test_bot_commands_and_modes():
 def test_bot_ui_and_menu():
     assert 0 < len(bot.BOT_DESCRIPTION) <= 512
     assert 0 < len(bot.BOT_SHORT_DESCRIPTION) <= 120
-    assert len(bot.BOT_COMMANDS) == 8
+    assert len(bot.BOT_COMMANDS) == 9
 
     rows = bot.MAIN_KEYBOARD.keyboard
     assert len(rows) == 2
     assert [btn.text for btn in rows[0]] == [bot.BTN_LOCATION, bot.BTN_EVENTS]
     assert not rows[0][0].request_location  # часть клиентов игнорирует такую кнопку
-    assert [btn.text for btn in rows[1]] == [bot.BTN_HELP]
+    assert [btn.text for btn in rows[1]] == [bot.BTN_MAP, bot.BTN_HELP]
     assert bot.BTN_HELP not in (bot.BTN_HELP_LEGACY, bot.BTN_SUPPORT)
     admin_rows = bot.ADMIN_KEYBOARD.keyboard
     assert len(admin_rows) == 3
@@ -1727,6 +1727,7 @@ def test_bot_ui_and_menu():
                 (18, 3003, "Test2", "Преображенская 24"),
                 (19, 3003, "Test2", "Парк Шевченко"),
                 (20, 2002, "Test", bot.BTN_STATUS),
+                (21, 2002, "Test", bot.BTN_MAP),
             ]
             for idx, uid, name, text in cases:
                 upd = Update(
@@ -1868,6 +1869,7 @@ def test_bot_ui_and_menu():
         assert any("радиус 500м" in t for t in texts)
         assert any("📍 А: Финиш" in t and "🏁 Б: Старт" in t for t in texts)
         assert any("💬 Ответ разработчика:" in t and "Уже починили, проверьте" in t for t in texts)
+        assert any("Интерактивная карта активных отметок" in t for t in texts)
         send_photos = [m for m in sent if hasattr(m, "photo")]
         assert len(send_photos) == 1
         assert "token=" in send_photos[0].reply_markup.inline_keyboard[0][0].web_app.url
