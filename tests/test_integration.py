@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from aiogram import Dispatcher
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendChatAction, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendChatAction, SendMessage, SendPhoto, SetChatMenuButton
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
@@ -1638,6 +1638,9 @@ def test_bot_ui_and_menu():
             async def send_chat_action(self, chat_id, action, **kwargs):
                 return await self(SendChatAction(chat_id=chat_id, action=action, **kwargs))
 
+            async def set_chat_menu_button(self, chat_id=None, menu_button=None, **kwargs):
+                return await self(SetChatMenuButton(chat_id=chat_id, menu_button=menu_button))
+
         db = SQLiteStorage(":memory:")
         await db.init()
         store = Store(60, checkpoint_ttl_minutes=90)
@@ -1870,6 +1873,12 @@ def test_bot_ui_and_menu():
         assert any("📍 А: Финиш" in t and "🏁 Б: Старт" in t for t in texts)
         assert any("💬 Ответ разработчика:" in t and "Уже починили, проверьте" in t for t in texts)
         assert any("Интерактивная карта активных отметок" in t for t in texts)
+        menu_btn_calls = [m for m in sent if isinstance(m, SetChatMenuButton)]
+        assert menu_btn_calls, "expected per-user WebApp menu button to be installed"
+        assert any(
+            m.chat_id == 2002 and m.menu_button is not None and "token=" in m.menu_button.web_app.url
+            for m in menu_btn_calls
+        )
         send_photos = [m for m in sent if hasattr(m, "photo")]
         assert len(send_photos) == 1
         assert "token=" in send_photos[0].reply_markup.inline_keyboard[0][0].web_app.url

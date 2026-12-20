@@ -21,6 +21,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     KeyboardButton,
     MenuButtonCommands,
+    MenuButtonWebApp,
     Message,
     ReplyKeyboardMarkup,
     WebAppInfo,
@@ -232,6 +233,33 @@ def _interactive_map_markup(user_id: int | None = None) -> InlineKeyboardMarkup 
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
 
+_MENU_BUTTON_SET_AT: dict[int, float] = {}
+
+
+async def _setup_user_menu_map_button(bot_obj, user_id: int | None):
+    # Кнопка меню (☰) с WebApp открывает карту в один тап — в отличие от
+    # reply-клавиатуры, которая умеет только слать текст боту. URL на
+    # юзера персональный (токен на 24 ч), поэтому ставим per-chat кнопку
+    # и обновляем не чаще раза в 20 часов на юзера.
+    if bot_obj is None or user_id is None:
+        return
+    if not config.WEBAPP_URL.startswith("https://"):
+        return
+    now_mono = time.monotonic()
+    prev = _MENU_BUTTON_SET_AT.get(user_id, 0.0)
+    if prev and now_mono - prev < 20 * 3600:
+        return
+    try:
+        url = append_map_token(config.WEBAPP_URL, user_id, config.BOT_TOKEN)
+        await bot_obj.set_chat_menu_button(
+            chat_id=user_id,
+            menu_button=MenuButtonWebApp(text="🗺 Карта", web_app=WebAppInfo(url=url)),
+        )
+        _MENU_BUTTON_SET_AT[user_id] = now_mono
+    except Exception as exc:
+        log.warning("set_chat_menu_button(map) failed for %s: %s", user_id, type(exc).__name__)
+
+
 def _build_events_markup(user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = []
     map_btn = _interactive_map_button(user_id)
@@ -440,8 +468,10 @@ async def _ensure_user_registered(user, bot, known_users: set, storage=None):
                     await marker(user.id)
                 except Exception as exc:
                     log.warning("mark_user_notified failed: %s", type(exc).__name__)
+        await _setup_user_menu_map_button(bot, user.id)
         return
     await _notify_about_new_user(user, bot, storage=storage)
+    await _setup_user_menu_map_button(bot, user.id)
 
 
 async def _handle_forbidden(user, bot, user_origins: dict, known_users: set, storage=None, **extra_dicts):
@@ -1418,7 +1448,8 @@ async def on_map(
     await _safe_answer(
         message,
         "🗺 Интерактивная карта активных отметок — нажмите кнопку ниже.\n"
-        "Внутри: 🎯 — ваша геопозиция для маршрута, +/− — масштаб, тап по карте — точка назначения.",
+        "Внутри: 🎯 — ваша геопозиция для маршрута, +/− — масштаб, тап по карте — точка назначения.\n"
+        "После первого открытия карта также доступна в один тап по кнопке ☰ меню в этом чате.",
         user_origins,
         known_users,
         storage=storage,
